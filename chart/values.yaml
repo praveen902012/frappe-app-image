@@ -16,6 +16,11 @@
 # Allow erpnext.image.tag without "@sha256:<digest>". Only for local experiments.
 allowMutableTag: false
 
+# TEST SWITCH, off by default. true accepts "erpnext" in site.bootstrap.installApps and an image
+# that contains apps/erpnext (a test image built with ALLOW_ERPNEXT=1). Every other guardrail
+# stays: namespace "erpnext", release "frappe" and the frappe/erpnext image are still refused.
+allowErpnext: false
+
 site:
   # Site directory name and Host header (required).
   name: ""

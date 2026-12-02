@@ -1,6 +1,8 @@
 {{- include "frappe-apps.guardrails" . }}
 {{- $image := include "frappe-apps.image" . }}
 {{- $config := printf "%s:%v:%s:%s:%s" .Values.erpnext.dbHost .Values.erpnext.dbPort (include "frappe-apps.redisCache" .) (include "frappe-apps.redisQueue" .) $image }}
+{{- /* The test switch changes the Job, so it changes the name too; off, the name is as before. */}}
+{{- if .Values.allowErpnext }}{{ $config = printf "%s:allowErpnext" $config }}{{ end }}
 {{- /* Name changes with the configuration or image, so Helm runs it again after such a change. */}}
 apiVersion: batch/v1
 kind: Job
@@ -36,10 +38,14 @@ spec:
           command: [bash, -ec]
           args:
             - |
+              {{- if .Values.allowErpnext }}
+              echo "TEST SWITCH allowErpnext is on: an image with apps/erpnext is accepted" >&2
+              {{- else }}
               if [ -e apps/erpnext ]; then
                 echo "GUARDRAIL: this image contains apps/erpnext; frappe-apps refuses ERPNext images" >&2
                 exit 1
               fi
+              {{- end }}
               ls -1 apps > sites/apps.txt
               test -f sites/common_site_config.json || echo '{}' > sites/common_site_config.json
               bench set-config -gp db_port "$DB_PORT"

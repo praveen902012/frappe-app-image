@@ -116,6 +116,35 @@ expect_fail "external DB outside the cluster" 'must be a Service in namespace fr
   && ok "external DB in the release namespace renders" || bad "external DB in the release namespace"
 expect_fail "upstream ServiceAccount re-enabled" 'erpnext.serviceAccount must be' frappe-apps "$chart" -n frappe-apps "${example[@]}" --set erpnext.serviceAccount.create=true
 
+echo "== allowErpnext test switch (off by default)"
+grep -q '^allowErpnext: false$' "$chart/values.yaml" && ok "allowErpnext defaults to false" || bad "allowErpnext default"
+boot=(--set site.bootstrap.enabled=true --show-only templates/site-bootstrap-job.yaml)
+"$helm" template frappe-apps "$chart" -n frappe-apps "${example[@]}" "${boot[@]}" > "$out/boot-default.yaml"
+"$helm" template frappe-apps "$chart" -n frappe-apps "${example[@]}" "${boot[@]}" --set allowErpnext=false > "$out/boot-off.yaml"
+cmp -s "$out/boot-default.yaml" "$out/boot-off.yaml" && ok "allowErpnext=false renders the same bootstrap Job as the default" || bad "allowErpnext=false differs from the default"
+for check in 'GUARDRAIL: refusing to install erpnext' 'GUARDRAIL: image contains apps/erpnext' 'lists erpnext' 'refusing to install erpnext\")'; do
+  grep -qF -- "$check" "$out/boot-off.yaml" && ok "off: bootstrap keeps: $check" || bad "off: bootstrap lost: $check"
+done
+grep -q 'this image contains apps/erpnext' "$out/16x.yaml" && ok "off: configure Job refuses an image with apps/erpnext" || bad "off: configure Job check missing"
+expect_fail "off: allowErpnext=false still refuses erpnext" 'installApps contains erpnext' frappe-apps "$chart" -n frappe-apps "${example[@]}" \
+  --set allowErpnext=false --set 'site.bootstrap.installApps={erpnext,hrms}'
+expect_fail "allowErpnext must be a boolean" 'allowErpnext must be true or false' frappe-apps "$chart" -n frappe-apps "${example[@]}" --set-string allowErpnext=yes
+on=("${example[@]}" --set allowErpnext=true --set 'site.bootstrap.installApps={erpnext,hrms}')
+"$helm" template frappe-apps "$chart" -n frappe-apps "${on[@]}" "${boot[@]}" > "$out/boot-on.yaml" && ok "on: erpnext and hrms render" || bad "on: render"
+grep -q -- '"--install-app=erpnext"' "$out/boot-on.yaml" && grep -q -- '"--install-app=hrms"' "$out/boot-on.yaml" && ok "on: one --install-app per entry" || bad "on: --install-app args"
+grep -qE 'app" = erpnext|image contains apps/erpnext|lists erpnext' "$out/boot-on.yaml" && bad "on: an ERPNext refusal is still in the bootstrap script" || ok "on: the bootstrap script's ERPNext refusals are off"
+grep -q 'if False:  # allowErpnext test switch' "$out/boot-on.yaml" && ok "on: new_site.py's own refusal is off" || bad "on: new_site.py refusal still active"
+grep -q 'TEST SWITCH allowErpnext is on' "$out/boot-on.yaml" && ok "on: the Job says the switch is on" || bad "on: no notice in the Job"
+"$helm" template frappe-apps "$chart" -n frappe-apps "${on[@]}" > "$out/on.yaml"
+name_off=$(grep -o 'frappe-apps-configure-[0-9a-f]*' "$out/16x.yaml" | head -1)
+name_on=$(grep -o 'frappe-apps-configure-[0-9a-f]*' "$out/on.yaml" | head -1)
+[ -n "$name_on" ] && [ "$name_on" != "$name_off" ] && ok "on: the configure Job gets a new name" || bad "on: configure Job name unchanged"
+expect_fail "on: namespace erpnext still refused" 'namespace "erpnext"' frappe-apps "$chart" -n erpnext "${on[@]}"
+expect_fail "on: release frappe still refused" 'release name "frappe"' frappe "$chart" -n frappe-apps "${on[@]}"
+expect_fail "on: frappe/erpnext image still refused" 'ERPNext image' frappe-apps "$chart" -n frappe-apps "${on[@]}" --set erpnext.image.repository=frappe/erpnext
+expect_fail "on: mutable tag still refused" 'must be pinned' frappe-apps "$chart" -n frappe-apps "${on[@]}" --set erpnext.image.tag=latest
+expect_fail "on: upstream createSite still refused" 'createSite' frappe-apps "$chart" -n frappe-apps "${on[@]}" --set erpnext.jobs.createSite.enabled=true
+
 echo "== allowMutableTag permits a plain tag"
 "$helm" template frappe-apps "$chart" -n frappe-apps "${example[@]}" --set erpnext.image.tag=dev --set allowMutableTag=true > /dev/null \
   && ok "allowMutableTag=true" || bad "allowMutableTag=true"

@@ -64,12 +64,15 @@ This chart must never render anything that could touch the existing ERPNext rele
 {{- fail (printf "GUARDRAIL: erpnext.image.tag %q must be pinned as \"<tag>@sha256:<64 hex>\" (or set allowMutableTag=true for local experiments)" $tag) -}}
 {{- end -}}
 {{- end -}}
+{{- if not (kindIs "bool" .Values.allowErpnext) -}}
+{{- fail "GUARDRAIL: allowErpnext must be true or false (it is a test switch; the default is false)" -}}
+{{- end -}}
 {{- $site := required "site.name is required" .Values.site.name -}}
 {{- if not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $site) -}}
 {{- fail (printf "GUARDRAIL: site.name %q is not a valid lowercase DNS name" $site) -}}
 {{- end -}}
 {{- range .Values.site.bootstrap.installApps -}}
-{{- if eq (lower (toString .)) "erpnext" -}}
+{{- if and (eq (lower (toString .)) "erpnext") (not (eq (toString $.Values.allowErpnext) "true")) -}}
 {{- fail "GUARDRAIL: site.bootstrap.installApps contains erpnext; this chart never installs ERPNext" -}}
 {{- end -}}
 {{- if not (regexMatch "^[a-z][a-z0-9_]*$" (toString .)) -}}

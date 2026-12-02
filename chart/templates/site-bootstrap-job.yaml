@@ -49,12 +49,20 @@ spec:
             - bash
             - -ec
             - |
+              {{- if .Values.allowErpnext }}
+              echo "TEST SWITCH allowErpnext is on: the ERPNext checks are skipped" >&2
+              for arg in "$@"; do
+                app=${arg#--install-app=}
+                test -d "apps/$app" || { echo "app $app is not in this image (apps/)" >&2; exit 1; }
+              done
+              {{- else }}
               for arg in "$@"; do
                 app=${arg#--install-app=}
                 if [ "$app" = erpnext ]; then echo "GUARDRAIL: refusing to install erpnext" >&2; exit 1; fi
                 test -d "apps/$app" || { echo "app $app is not in this image (apps/)" >&2; exit 1; }
               done
               if [ -e apps/erpnext ]; then echo "GUARDRAIL: image contains apps/erpnext" >&2; exit 1; fi
+              {{- end }}
               if [ -f "sites/$SITE_NAME/site_config.json" ]; then
                 echo "Site $SITE_NAME already exists; no changes made"
               else
@@ -65,10 +73,12 @@ spec:
               unset DB_ROOT_PASSWORD ADMIN_PASSWORD
               apps=$(bench --site "$SITE_NAME" list-apps)
               echo "$apps"
+              {{- if not .Values.allowErpnext }}
               if printf '%s\n' "$apps" | grep -qi erpnext; then
                 echo "GUARDRAIL: site $SITE_NAME lists erpnext" >&2
                 exit 1
               fi
+              {{- end }}
             - create-site
           args:
             {{- range .Values.site.bootstrap.installApps }}
@@ -79,7 +89,8 @@ spec:
             - name: SITE_NAME
               value: {{ .Values.site.name | quote }}
             - name: NEW_SITE_PY
-              value: {{ .Files.Get "files/new_site.py" | quote }}
+              {{- /* allowErpnext (test switch) turns off the script's own erpnext refusal; the file is unchanged. */}}
+              value: {{ ternary (.Files.Get "files/new_site.py" | replace "if any(app.strip().lower() == \"erpnext\" for app in apps):" "if False:  # allowErpnext test switch") (.Files.Get "files/new_site.py") .Values.allowErpnext | quote }}
             - name: DB_HOST
               value: {{ .Values.erpnext.dbHost | quote }}
             - name: DB_PORT

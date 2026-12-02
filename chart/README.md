@@ -39,6 +39,12 @@ with `--show-only`. `helm template`/`install`/`upgrade` fail when:
 At run time the configure and bootstrap Jobs also stop if the image contains `apps/erpnext`, and
 the bootstrap Job fails if `bench --site <site> list-apps` lists erpnext.
 
+**Test switch.** `allowErpnext: true` (default `false`) accepts `erpnext` in
+`site.bootstrap.installApps` and an image that contains `apps/erpnext`, for a test image built
+with `ALLOW_ERPNEXT=1`. It is for tests only. With it on, the rows above about the namespace, the
+release name, the `frappe/erpnext` image, pinned tags and upstream jobs still apply. With it off
+the chart renders exactly as it did before the switch existed.
+
 `chart/tests/guardrails.sh` proves each guardrail (CI runs it, see `.github/workflows/chart.yml`).
 
 ## Values
