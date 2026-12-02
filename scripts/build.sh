@@ -18,6 +18,9 @@
 #                  the cache (mode=max keeps the custom stage); CI exports only OUTPUT=cache.
 #   SKIP_PRECHECK=1         skip the pre-build app check (it still runs inside the build)
 #   EXTRA_BUILD_FLAGS       extra flags for docker buildx build (word-split)
+#   ALLOW_ERPNEXT=1         TEST SWITCH, off by default. Accepts erpnext and apps that require it,
+#                  labels the image io.frappe.erpnext="allowed-for-test", tags it
+#                  test-<apps>-<pin>, and refuses to use an image repository named frappe-apps.
 #
 # Writes build/build.env (IMAGE, TAG, REF, DIGEST, CONFIG_DIGEST[, PUSHED_BY_DIGEST]) and
 # build/metadata.json. For OUTPUT=push, REF is IMAGE@DIGEST (the tag does not exist yet).
@@ -35,6 +38,18 @@ if [[ "$(uname -m)" != x86_64 && "${ALLOW_EMULATION:-0}" != 1 ]]; then
   echo "Refusing to build linux/amd64 under emulation on $(uname -m) (hours, flaky)." >&2
   echo "Build in CI (GitHub Actions) or on an amd64 host. ALLOW_EMULATION=1 overrides." >&2
   exit 1
+fi
+
+# Test switch: exactly "1" turns it on; anything else is off (and is passed on as off).
+if [[ "${ALLOW_ERPNEXT:-}" == 1 ]]; then
+  export ALLOW_ERPNEXT=1
+  if [[ "${IMAGE##*/}" == frappe-apps ]]; then
+    echo "ALLOW_ERPNEXT=1: a test image must not go to the frappe-apps repository; use frappe-apps-test." >&2
+    exit 1
+  fi
+  echo "ALLOW_ERPNEXT=1: building a TEST image that may contain ERPNext" >&2
+else
+  export ALLOW_ERPNEXT=0
 fi
 
 python3 image/bench_apps.py validate apps.json
@@ -66,6 +81,14 @@ else
   prefix="frappe-${FRAPPE_COMMIT:0:7}"
 fi
 TAG="${prefix}-${PIN7}-${BUILD_N}"
+test_flags=()
+if [[ "$ALLOW_ERPNEXT" == 1 ]]; then
+  # e.g. test-erpnext-hrms-1a2b3c4: clearly not a normal build.
+  names=${APP_NAMES#frappe}
+  names=${names# }
+  TAG="test-${names// /-}-${PIN7}"
+  test_flags=(--build-arg ALLOW_ERPNEXT=1 --label io.frappe.erpnext=allowed-for-test)
+fi
 
 # Reproducible timestamps: the same inputs give the same image config and layers,
 # so the image pushed after the tests is bit-for-bit the image that was tested.
@@ -104,6 +127,7 @@ docker buildx build \
   --build-arg "APT_BUILD_PACKAGES=$APT_BUILD_PACKAGES" \
   --build-arg "IMAGE_SOURCE=${IMAGE_SOURCE:-}" \
   --build-arg "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" \
+  "${test_flags[@]}" \
   "${secret_flags[@]}" \
   "${cache_flags[@]}" \
   "${extra[@]}" \

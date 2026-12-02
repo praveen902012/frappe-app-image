@@ -48,6 +48,9 @@ RUN --mount=type=bind,source=image/bench_apps.py,target=/opt/build/bench_apps.py
 FROM core AS custom
 ARG CUSTOM_APPS="[]"
 ARG APPS_LOCK=""
+# Test switch, off by default (scripts/build.sh passes 1 only for ALLOW_ERPNEXT=1 and then
+# labels the image io.frappe.erpnext="allowed-for-test").
+ARG ALLOW_ERPNEXT=0
 # 0. Debian packages the custom apps need only to build (apps.json "apt_build"), as root.
 #    Nothing outside the bench reaches the runtime image, so they are not shipped.
 ARG DEBIAN_SNAPSHOT

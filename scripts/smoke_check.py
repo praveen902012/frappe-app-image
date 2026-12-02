@@ -1,6 +1,8 @@
 """Runs INSIDE the image (piped to the bench's Python by scripts/smoke-test.sh).
 
 Expects env EXPECTED_APPS="frappe app1 ..." and optionally EXPECTED_FRAPPE_VERSION.
+ALLOW_ERPNEXT=1 (test images only) skips the two "ERPNext is absent" checks; every other
+check, including "exactly the expected apps", still runs.
 """
 import importlib
 import importlib.util
@@ -33,8 +35,11 @@ apps_json = json.loads((BENCH / "sites/apps.json").read_text())
 check(on_disk == sorted(expected), f"apps/ = {on_disk}")
 check(apps_txt == expected, f"sites/apps.txt = {apps_txt}")
 check(sorted(apps_json) == sorted(expected), f"sites/apps.json lists {sorted(apps_json)}")
-check(importlib.util.find_spec("erpnext") is None, "erpnext is not importable")
-check("erpnext" not in on_disk + apps_txt + list(apps_json), "erpnext is not in apps/, apps.txt or apps.json")
+if os.environ.get("ALLOW_ERPNEXT", "") == "1":
+    print("SKIP ERPNext-absent checks: ALLOW_ERPNEXT=1 (test image)", flush=True)
+else:
+    check(importlib.util.find_spec("erpnext") is None, "erpnext is not importable")
+    check("erpnext" not in on_disk + apps_txt + list(apps_json), "erpnext is not in apps/, apps.txt or apps.json")
 lock = json.loads((BENCH / "apps.lock.json").read_text()) if (BENCH / "apps.lock.json").exists() else []
 check([a["name"] for a in lock] == expected, "apps.lock.json matches the expected apps")
 

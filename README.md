@@ -101,6 +101,22 @@ and setuptools stay. Every build with the same timestamp gets the same package v
    not in `apps/`, `apps.txt`, `apps.json`; `bench version` lists exactly our apps; Frappe
    version matches) and `scripts/install-test.sh` (`bench --site … list-apps` has no ERPNext).
 
+### Test switch: `ALLOW_ERPNEXT`
+
+Off by default, and everything above then holds. It exists only to measure the charts with a
+realistic, heavy site.
+
+- It is read from the environment, never from `apps.json`. Only the exact value `1` turns it
+  on. In CI only a manual run of the workflow with the `allow_erpnext` box ticked sets it.
+- On: `bench_apps.py` accepts `erpnext` and apps that require it (it must still be listed
+  before them), and the "ERPNext is absent" checks of the smoke and install tests are skipped.
+  Every other check still runs.
+- A test image is marked three ways: the label `io.frappe.erpnext="allowed-for-test"`, a tag
+  `test-<apps>-<pin>`, and its own package `frappe-apps-test`. `scripts/build.sh` refuses to
+  build one into a repository named `frappe-apps`, and `scripts/smoke-test.sh` refuses a
+  labelled image unless the switch is on.
+- `tests/test_allow_erpnext.py` covers both states.
+
 ### Add or bump a custom app
 
 Resolve the commit yourself; never pin a branch name:

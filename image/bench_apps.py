@@ -51,6 +51,19 @@ DELTA = Path(os.environ.get("DELTA_PATH", "/home/frappe/delta"))
 # Custom app checkouts made by `fetch-custom` (the only step that sees the token) for `custom`.
 SRC = Path(os.environ.get("CUSTOM_SRC_PATH", "/home/frappe/custom-src"))
 FORBIDDEN_APPS = {"erpnext"}
+
+
+def allow_erpnext() -> bool:
+    """Test switch, off by default. Only ALLOW_ERPNEXT=1 in the environment turns it on
+    (never apps.json): the engine then accepts erpnext and apps that require it, and
+    scripts/build.sh labels the image io.frappe.erpnext="allowed-for-test"."""
+    return os.environ.get("ALLOW_ERPNEXT", "") == "1"
+
+
+def forbidden_apps() -> set[str]:
+    return set() if allow_erpnext() else FORBIDDEN_APPS
+
+
 # Always used with fullmatch(): "$" alone would accept a trailing newline.
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -180,7 +193,7 @@ def validate_entry(app, where: str) -> list[str]:
     if "private" in app and not isinstance(app["private"], bool):
         errors.append(f"{where}: private must be true or false")
     repo = url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1].lower()
-    if name in FORBIDDEN_APPS or repo in FORBIDDEN_APPS:
+    if name in forbidden_apps() or repo in forbidden_apps():
         errors.append(f"{where}: ERPNext is not allowed in this image")
     for key in APT_KEYS:
         if key not in app:
@@ -316,17 +329,19 @@ def inspect_app(app_dir: Path, name: str, frappe_version: str, known: set[str]) 
         raise BuildError(f"{name}: {hooks.relative_to(app_dir)} not found (is 'name' the app's module name?)")
     required = required_apps_from_hooks(hooks.read_text(), f"{name}/hooks.py")
     for req in required:
-        if req in FORBIDDEN_APPS:
+        if req in forbidden_apps():
             problems.append(f"hooks.py required_apps contains '{req}'")
         elif req != "frappe" and req not in known:
             problems.append(f"hooks.py requires app '{req}', which is not listed before it in apps.json")
 
     reqs, frappe_deps = python_requirements(app_dir)
     for r in reqs:
+        if allow_erpnext():
+            continue
         if _req_name(r) in FORBIDDEN_APPS or "/erpnext" in r.lower():
             problems.append(f"Python dependency on ERPNext: {r.strip()}")
     for dep_app, spec in frappe_deps.items():
-        if dep_app in FORBIDDEN_APPS:
+        if dep_app in forbidden_apps():
             problems.append(f"[tool.bench.frappe-dependencies] requires {dep_app} {spec}")
         elif dep_app == "frappe":
             ok = spec_allows(spec, frappe_version)
@@ -339,7 +354,7 @@ def inspect_app(app_dir: Path, name: str, frappe_version: str, known: set[str]) 
 
     importers = []
     pat = re.compile(r"^\s*(from\s+erpnext[\s.]|import\s+erpnext\b)", re.M)
-    for py in (app_dir / name).rglob("*.py"):
+    for py in ([] if allow_erpnext() else (app_dir / name).rglob("*.py")):
         try:
             if pat.search(py.read_text(errors="ignore")):
                 importers.append(str(py.relative_to(app_dir)))
@@ -353,6 +368,9 @@ def inspect_app(app_dir: Path, name: str, frappe_version: str, known: set[str]) 
         raise BuildError(
             f"custom app '{name}' cannot work in an image without ERPNext:\n  - "
             + "\n  - ".join(problems))
+    if allow_erpnext():
+        log(f"{name}: OK (required_apps={required or '[]'}; ALLOW_ERPNEXT=1, test image: ERPNext checks skipped)")
+        return
     log(f"{name}: OK (required_apps={required or '[]'}, no ERPNext dependency)")
 
 

@@ -24,6 +24,10 @@ on:
         type: string
         required: false
         default: ""
+      allow_erpnext:
+        description: TEST ONLY. Accept erpnext and apps that require it; the image goes to frappe-apps-test with a test- tag
+        type: boolean
+        default: false
       request_id:
         description: Optional request id (letters, digits, . _ -; max 64). Run name becomes "build req-<id>"
         type: string
@@ -72,7 +76,14 @@ jobs:
           # Passed through env, never interpolated into the script.
           REQUEST_ID: ${{ inputs.request_id }}
           APPS_JSON_B64: ${{ inputs.apps_json_b64 }}
+          # Test switch: only a manual run with the box ticked turns it on.
+          ALLOW_ERPNEXT_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_erpnext }}
         run: |
+          if [[ "$ALLOW_ERPNEXT_INPUT" == true ]]; then
+            export ALLOW_ERPNEXT=1
+            echo "ALLOW_ERPNEXT=1" >> "$GITHUB_ENV"
+            echo "::warning::ALLOW_ERPNEXT is on: this run builds a TEST image that may contain ERPNext"
+          fi
           if [[ -n "$REQUEST_ID" ]]; then
             [[ "$REQUEST_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
               echo "::error::request_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\$"; exit 1; }
@@ -88,12 +99,20 @@ jobs:
           cat apps.json
 
       - name: Unit tests (image/bench_apps.py)
+        env:
+          # The tests cover both states of the switch themselves.
+          ALLOW_ERPNEXT: "0"
         run: python3 -m unittest discover -s tests -v
 
       - name: Image name
         run: |
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          echo "IMAGE=ghcr.io/$owner/frappe-apps" >> "$GITHUB_ENV"
+          if [[ "${ALLOW_ERPNEXT:-}" == 1 ]]; then
+            # Test images never share a package with normal builds.
+            echo "IMAGE=ghcr.io/$owner/frappe-apps-test" >> "$GITHUB_ENV"
+          else
+            echo "IMAGE=ghcr.io/$owner/frappe-apps" >> "$GITHUB_ENV"
+          fi
 
       # Private app repos: a GitHub App (preferred; short-lived token, revoked at job end) if
       # vars.APPS_GITHUB_APP_ID is set, else the APPS_GIT_TOKEN secret (fine-grained PAT,
