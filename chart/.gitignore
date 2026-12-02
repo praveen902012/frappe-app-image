@@ -1,0 +1,6 @@
+# charts/erpnext-8.0.80.tgz is vendored on purpose: keep it tracked.
+*.local.yaml
+*.secret.yaml
+*.tgz
+!charts/erpnext-8.0.80.tgz
+.helm-rendered.yaml

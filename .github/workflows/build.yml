@@ -1,0 +1,262 @@
+name: Build image
+# A control app finds its run by this name: exactly "build req-<request_id>".
+run-name: ${{ inputs.request_id && format('build req-{0}', inputs.request_id) || format('Build image ({0} {1})', github.event_name, github.ref_name) }}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps.json
+      - Containerfile
+      - image/**
+      - scripts/**
+      - tests/**
+      - .github/workflows/build.yml
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push the image to GHCR after the tests pass
+        type: boolean
+        default: true
+      apps_json_b64:
+        description: Optional base64 of an apps.json that replaces the repo's apps.json for this run
+        type: string
+        required: false
+        default: ""
+      request_id:
+        description: Optional request id (letters, digits, . _ -; max 64). Run name becomes "build req-<id>"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  # Separate groups per request, so queued requests from a control app don't cancel each other.
+  group: build-${{ github.ref }}-${{ inputs.request_id || 'ci' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUILD_N: ${{ github.run_number }}
+  IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+  # The GitHub Actions cache holds ONLY the public Frappe core stages (scope frappe-core),
+  # never the custom stage or the final image (they contain private app source, and pull
+  # requests from forks can read caches of the default branch). See "Cache policy" below.
+  CORE_CACHE: type=gha,scope=frappe-core
+
+jobs:
+  build:
+    # Native amd64: no QEMU.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Inputs (request id, apps.json override)
+        id: inputs
+        env:
+          # Passed through env, never interpolated into the script.
+          REQUEST_ID: ${{ inputs.request_id }}
+          APPS_JSON_B64: ${{ inputs.apps_json_b64 }}
+        run: |
+          if [[ -n "$REQUEST_ID" ]]; then
+            [[ "$REQUEST_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+              echo "::error::request_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\$"; exit 1; }
+            echo "REQUEST_ID=$REQUEST_ID" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$APPS_JSON_B64" ]]; then
+            python3 -c 'import base64,os,sys; sys.stdout.buffer.write(base64.b64decode(os.environ["APPS_JSON_B64"], validate=True))' \
+              > apps.json.new || { echo "::error::apps_json_b64 is not valid base64"; exit 1; }
+            mv apps.json.new apps.json
+            echo "Using apps.json from the apps_json_b64 input"
+          fi
+          python3 image/bench_apps.py validate apps.json
+          cat apps.json
+
+      - name: Unit tests (image/bench_apps.py)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Image name
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          echo "IMAGE=ghcr.io/$owner/frappe-apps" >> "$GITHUB_ENV"
+
+      # Private app repos: a GitHub App (preferred; short-lived token, revoked at job end) if
+      # vars.APPS_GITHUB_APP_ID is set, else the APPS_GIT_TOKEN secret (fine-grained PAT,
+      # read-only Contents). The token goes only to the steps below that clone apps.
+      - name: GitHub App token for private app repos
+        id: app-token
+        if: vars.APPS_GITHUB_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.APPS_GITHUB_APP_ID }}
+          private-key: ${{ secrets.APPS_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ vars.APPS_GITHUB_APP_OWNER || github.repository_owner }}
+          permission-contents: read
+
+      - name: Check the custom apps (hooks.py, dependencies, Frappe version)
+        id: precheck
+        env:
+          GIT_TOKEN: ${{ steps.app-token.outputs.token || secrets.APPS_GIT_TOKEN }}
+        run: python3 image/bench_apps.py precheck apps.json
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # BuildKit pinned by digest (multi-arch index of moby/buildkit:v0.35.1).
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+      # Cache policy:
+      #  - pushes to main / workflow_dispatch: export the core stages (frappe only, public) to
+      #    the cache and read them back; the custom-app build is never exported (no CACHE_TO).
+      #  - pull requests from this repo: read the core cache, write nothing.
+      #  - pull requests from forks: no cache at all.
+      # (A fork PR runs its own copy of this file, so this is not a boundary against it; the
+      # boundary is that no cache ever contains private app source.)
+      - name: Cache policy
+        id: cache
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ "$EVENT" == pull_request && "$HEAD_REPO" != "$REPO" ]]; then
+            echo "pull request from a fork: no cache"
+          elif [[ "$EVENT" == pull_request ]]; then
+            echo "CACHE_FROM=$CORE_CACHE" >> "$GITHUB_ENV"
+            echo "pull request: read the core cache only"
+          else
+            echo "CACHE_FROM=$CORE_CACHE" >> "$GITHUB_ENV"
+            echo "warm=true" >> "$GITHUB_OUTPUT"
+            echo "read and write the core cache"
+          fi
+
+      - name: Build the Frappe core stages (public only) and export them to the cache
+        if: steps.cache.outputs.warm == 'true'
+        env:
+          OUTPUT: cache
+          SKIP_PRECHECK: "1"
+          CACHE_TO: ${{ env.CORE_CACHE }},mode=max
+        run: scripts/build.sh
+
+      - name: Build (linux/amd64) and load for testing
+        id: build
+        env:
+          OUTPUT: load
+          SKIP_PRECHECK: "1"
+          GIT_TOKEN: ${{ steps.app-token.outputs.token || secrets.APPS_GIT_TOKEN }}
+        run: |
+          scripts/build.sh
+          cp build/build.env build/tested.env
+
+      - name: Smoke tests (and token leak check)
+        id: smoke
+        env:
+          GIT_TOKEN: ${{ steps.app-token.outputs.token || secrets.APPS_GIT_TOKEN }}
+        run: |
+          source build/tested.env
+          scripts/smoke-test.sh "$IMAGE:$TAG"
+
+      - name: Install test (mariadb 10.11.19 + valkey 7.2.14, new site, ping)
+        id: install
+        run: |
+          source build/tested.env
+          scripts/install-test.sh "$IMAGE:$TAG"
+
+      - name: Vulnerability scan (report only)
+        if: always() && hashFiles('build/tested.env') != ''
+        run: |
+          source build/tested.env
+          echo "TESTED_REF=$IMAGE:$TAG" >> "$GITHUB_ENV"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        if: always() && env.TESTED_REF != ''
+        with:
+          image-ref: ${{ env.TESTED_REF }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
+          format: table
+          output: build/trivy.txt
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        if: always() && env.TESTED_REF != ''
+        with:
+          image-ref: ${{ env.TESTED_REF }}
+          format: cyclonedx
+          output: build/sbom.cdx.json
+          skip-setup-trivy: true
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Push by digest (no tag), verify it is the tested image, and only then create the tag.
+      - name: Push by digest (same build, from the builder's cache; zstd layers), verify, tag
+        id: push
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        env:
+          OUTPUT: push
+          SKIP_PRECHECK: "1"
+          GIT_TOKEN: ${{ steps.app-token.outputs.token || secrets.APPS_GIT_TOKEN }}
+        run: |
+          source build/tested.env
+          tested="$IMAGE:$TAG"
+          export TESTED_CONFIG_DIGEST=$CONFIG_DIGEST
+          scripts/build.sh
+          source build/build.env
+          scripts/verify-pushed.sh "$tested" "$IMAGE@$DIGEST" "$IMAGE:$TAG"
+          echo "ref=$IMAGE:$TAG@$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Report (build/report.json)
+        if: always()
+        env:
+          # REQUEST_ID comes from $GITHUB_ENV (validated in the Inputs step).
+          # report.py also requires verify.json passed + tagged before it reports pushed=true.
+          PUSHED: ${{ steps.push.outcome == 'success' }}
+          JOB_STATUS: ${{ job.status }}
+          OUTCOME_INPUTS: ${{ steps.inputs.outcome }}
+          OUTCOME_PRECHECK: ${{ steps.precheck.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_SMOKE: ${{ steps.smoke.outcome }}
+          OUTCOME_INSTALL: ${{ steps.install.outcome }}
+          OUTCOME_PUSH: ${{ steps.push.outcome }}
+        run: |
+          python3 scripts/report.py write
+          cat build/report.json
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            python3 scripts/report.py summary
+            if [[ -s build/trivy.txt ]]; then
+              echo "## Trivy (HIGH/CRITICAL, fixed upstream)"
+              echo '```'; head -c 60000 build/trivy.txt; echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      # Control apps: download the artifact named exactly "build-report-<run_number>";
+      # report.json is at the root of the archive.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: build-report-${{ github.run_number }}
+          path: |
+            build/report.json
+            build/build.env
+            build/tested.env
+            build/verify.json
+            build/metadata.json
+            build/install-test.env
+            build/trivy.txt
+            build/sbom.cdx.json
+          if-no-files-found: ignore
+          overwrite: true

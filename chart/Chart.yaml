@@ -1,0 +1,14 @@
+apiVersion: v2
+name: frappe-apps
+description: Frappe framework with custom apps (no ERPNext) on k3s, wrapping the generic frappe/erpnext chart
+type: application
+version: 0.2.0
+appVersion: "16.35.0"
+dependencies:
+  # The upstream "erpnext" chart is the generic Frappe chart (nginx, gunicorn, socketio, workers,
+  # scheduler, valkey). Its ERPNext-specific parts (site-creation jobs defaulting to
+  # installApps: [erpnext], the frappe/erpnext image) are disabled and guarded in this chart.
+  # Vendored as charts/erpnext-8.0.80.tgz so CI and installs need no chart repository.
+  - name: erpnext
+    version: 8.0.80
+    repository: https://helm.erpnext.com

@@ -1,0 +1,9 @@
+.git/
+.gitignore
+.helmignore
+tests/
+*.local.yaml
+*.secret.yaml
+*.tmp
+*.swp
+*~

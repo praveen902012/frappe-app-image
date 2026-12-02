@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Install pinned Frappe apps into the image's bench, and check them.
+
+Runs in two places:
+  * on the host / CI runner, before the build:   validate, precheck, build-args
+  * inside the image build (frappe/build image): core, finalize-core, fetch-custom, custom
+    (fetch-custom runs only git, with the token; custom runs bench, without it)
+
+Only the Python standard library is used, so it runs on any Python >= 3.11.
+Secrets: a GitHub token is read from a file (BuildKit secret or GIT_TOKEN_FILE)
+or from $GIT_TOKEN on the host. It is given only to the `git` processes this script
+runs itself, through GIT_CONFIG_* variables in that process's environment: never on a
+command line, never printed, never written to disk, never put in os.environ. bench,
+pip/uv, yarn, node and the apps' build backends run with an environment that has no
+token and no GIT_CONFIG_* at all (see tool_env), and in the image build they run in a
+RUN step that has no secret mounted (fetch-custom clones, custom installs).
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    tomllib = None
+
+BENCH = Path(os.environ.get("BENCH_PATH", "/home/frappe/frappe-bench"))
+DELTA = Path(os.environ.get("DELTA_PATH", "/home/frappe/delta"))
+# Custom app checkouts made by `fetch-custom` (the only step that sees the token) for `custom`.
+SRC = Path(os.environ.get("CUSTOM_SRC_PATH", "/home/frappe/custom-src"))
+FORBIDDEN_APPS = {"erpnext"}
+# Always used with fullmatch(): "$" alone would accept a trailing newline.
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# https://host/path[/more](.git): no credentials, port, query, fragment, whitespace or control chars.
+URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)+(\.git)?$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+FRAPPE_URLS = {"https://github.com/frappe/frappe", "https://github.com/frappe/frappe.git"}
+# Never passed to anything but our own git: they can carry the token (extraheader).
+SECRET_ENV_RE = re.compile(r"^(GIT_TOKEN.*|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+"
+                           r"|GIT_CONFIG_PARAMETERS|GH_TOKEN|GITHUB_TOKEN)$")
+
+
+class BuildError(SystemExit):
+    def __init__(self, msg: str):
+        super().__init__(f"\nERROR: {msg}\n")
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def log(msg: str) -> None:
+    print(f"[bench_apps] {msg}", flush=True)
+
+
+def run(cmd: list[str], cwd: Path | None = None, capture: bool = False,
+        env: dict[str, str] | None = None) -> str:
+    """Run a command. Without `env` it gets tool_env(): no token, no GIT_CONFIG_*.
+    Commands never contain secrets (only git() adds the token, in its environment)."""
+    log("+ " + " ".join(cmd))
+    res = subprocess.run(cmd, cwd=cwd, text=True, check=False, env=tool_env() if env is None else env,
+                         stdout=subprocess.PIPE if capture else None)
+    if res.returncode != 0:
+        raise BuildError(f"command failed ({res.returncode}): {' '.join(cmd)}")
+    return (res.stdout or "").strip()
+
+
+def read_token() -> str:
+    path = Path(os.environ.get("GIT_TOKEN_FILE", "/run/secrets/git_token"))
+    if path.is_file():
+        tok = path.read_text().strip()
+        if tok:
+            return tok
+    return os.environ.get("GIT_TOKEN", "").strip()
+
+
+_TOKEN = ""  # set by configure_git_auth(); only git_env() reads it
+
+
+def configure_git_auth() -> None:
+    """Read the token once, for git_env(). os.environ is not changed, except that $GIT_TOKEN
+    is removed from it, so nothing started later can inherit the token by accident."""
+    global _TOKEN
+    _TOKEN = read_token()
+    os.environ.pop("GIT_TOKEN", None)
+    if _TOKEN:
+        log("git: using a token for https://github.com/ (value not shown; given to git only)")
+
+
+def tool_env() -> dict[str, str]:
+    """Environment for everything except our own git: bench, pip/uv, yarn, node, build backends."""
+    env = {k: v for k, v in os.environ.items() if not SECRET_ENV_RE.match(k)}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def git_env() -> dict[str, str]:
+    """Environment for git processes we run: the caller's git config (GIT_CONFIG_*) plus,
+    if a token is configured, an extraheader for https://github.com/ only."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_TOKEN")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if _TOKEN:
+        basic = base64.b64encode(f"x-access-token:{_TOKEN}".encode()).decode()
+        n = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+        env[f"GIT_CONFIG_KEY_{n}"] = "http.https://github.com/.extraheader"
+        env[f"GIT_CONFIG_VALUE_{n}"] = f"AUTHORIZATION: basic {basic}"
+        env["GIT_CONFIG_COUNT"] = str(n + 1)
+    return env
+
+
+def frappe_version_from_source(text: str) -> str:
+    m = re.search(r"""^__version__\s*=\s*["']([^"']+)["']""", text, re.M)
+    if not m:
+        raise BuildError("cannot find __version__ in frappe/__init__.py")
+    return m.group(1)
+
+
+# --------------------------------------------------------------------------- apps.json
+
+
+def branch_ok(branch: str) -> bool:
+    return bool(BRANCH_RE.fullmatch(branch)) and ".." not in branch and "//" not in branch \
+        and not branch.startswith(("-", "/", ".")) and not branch.endswith(("/", ".", ".lock"))
+
+
+def validate_entry(app, where: str) -> list[str]:
+    """Problems with one apps.json entry. Messages never echo url/branch values (a pasted
+    token could be in them)."""
+    if not isinstance(app, dict):
+        return [f"{where}: must be an object"]
+    errors = []
+    for key in ("name", "url", "branch", "commit"):
+        if not isinstance(app.get(key), str) or not app[key].strip():
+            errors.append(f"{where}: '{key}' is required")
+    def text(key):
+        return app.get(key) if isinstance(app.get(key), str) else ""
+    name, url, branch, commit = text("name"), text("url"), text("branch"), text("commit")
+    if name and not NAME_RE.fullmatch(name):
+        errors.append(f"{where}: name must be a Python package name ([a-z][a-z0-9_]*)")
+    if commit and not SHA_RE.fullmatch(commit):
+        errors.append(f"{where}: commit must be a full 40-character lowercase SHA")
+    if url and not url.startswith("https://"):
+        errors.append(f"{where}: url must be https:// (tokens are sent to https://github.com/ only)")
+    if "@" in url.split("//", 1)[-1].split("/", 1)[0]:
+        errors.append(f"{where}: url must not contain credentials")
+    elif url.startswith("https://") and not URL_RE.fullmatch(url):
+        errors.append(f"{where}: url must look like https://host/owner/repo(.git) "
+                      "(letters, digits, . _ - only; no port, query, spaces or control characters)")
+    if branch and not branch_ok(branch):
+        errors.append(f"{where}: branch must match [A-Za-z0-9._/-]{{1,100}}, without '..', '//', "
+                      "a leading '-', '/' or '.', or a trailing '/', '.' or '.lock'")
+    if "private" in app and not isinstance(app["private"], bool):
+        errors.append(f"{where}: private must be true or false")
+    repo = url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1].lower()
+    if name in FORBIDDEN_APPS or repo in FORBIDDEN_APPS:
+        errors.append(f"{where}: ERPNext is not allowed in this image")
+    extra = set(app) - {"name", "url", "branch", "commit", "private"}
+    if extra:
+        errors.append(f"{where}: unknown keys {sorted(extra)}")
+    return errors
+
+
+def validate_apps(apps) -> list[dict]:
+    if not isinstance(apps, list) or not apps:
+        raise BuildError("apps.json must be a non-empty JSON list")
+    errors, seen = [], set()
+    for i, app in enumerate(apps):
+        where = f"apps.json[{i}]"
+        errors += validate_entry(app, where)
+        name = app.get("name") if isinstance(app, dict) and isinstance(app.get("name"), str) else ""
+        if name and name in seen:
+            errors.append(f"{where}: duplicate app '{name}'")
+        seen.add(name)
+    if isinstance(apps[0], dict):
+        if apps[0].get("name") != "frappe":
+            errors.append("the first entry must be frappe")
+        elif apps[0].get("url") not in FRAPPE_URLS:
+            errors.append("apps.json[0]: the frappe url must be https://github.com/frappe/frappe(.git)")
+    if errors:
+        raise BuildError("invalid apps.json:\n  " + "\n  ".join(errors))
+    return apps
+
+
+def load_lock(path: str | Path) -> list[dict]:
+    try:
+        apps = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise BuildError(f"cannot read {path}: {e}")
+    return validate_apps(apps)
+
+
+def custom_pins_from_env() -> list[dict]:
+    """CUSTOM_APPS (build arg) re-validated inside the build: the same rules as apps.json."""
+    try:
+        apps = json.loads(os.environ.get("CUSTOM_APPS", "[]") or "[]")
+    except json.JSONDecodeError as e:
+        raise BuildError(f"CUSTOM_APPS is not valid JSON: {e}")
+    if not isinstance(apps, list):
+        raise BuildError("CUSTOM_APPS must be a JSON list")
+    if any(isinstance(a, dict) and a.get("name") == "frappe" for a in apps):
+        raise BuildError("CUSTOM_APPS must not contain frappe")
+    frappe_stub = {"name": "frappe", "url": "https://github.com/frappe/frappe", "branch": "x", "commit": "0" * 40}
+    validate_apps([frappe_stub, *apps])
+    return apps
+
+
+# --------------------------------------------------------------------------- app inspection
+
+
+def _literal_strings(node: ast.AST) -> list[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                out.append(elt.value)
+            else:
+                return None
+        return out
+    return None
+
+
+def required_apps_from_hooks(source: str, where: str) -> list[str]:
+    tree = ast.parse(source, filename=where)
+    found: list[str] = []
+    for node in ast.walk(tree):
+        targets, value = [], None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets, value = [node.target], node.value
+        if any(isinstance(t, ast.Name) and t.id == "required_apps" for t in targets):
+            values = _literal_strings(value) if value is not None else None
+            if values is None:
+                raise BuildError(f"{where}: required_apps is not a literal list; check it by hand")
+            found += values
+    # Entries may be "erpnext" or "frappe/erpnext" style repo references.
+    return [v.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1] for v in found]
+
+
+def _req_name(req: str) -> str:
+    req = req.strip()
+    m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", req)
+    name = m.group(1) if m else req
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def python_requirements(app_dir: Path) -> tuple[list[str], dict]:
+    reqs: list[str] = []
+    frappe_deps: dict = {}
+    pyproject = app_dir / "pyproject.toml"
+    if pyproject.is_file() and tomllib:
+        data = tomllib.loads(pyproject.read_text())
+        reqs += data.get("project", {}).get("dependencies", []) or []
+        frappe_deps = data.get("tool", {}).get("bench", {}).get("frappe-dependencies", {}) or {}
+    for name in ("requirements.txt",):
+        f = app_dir / name
+        if f.is_file():
+            reqs += [l for l in f.read_text().splitlines() if l.strip() and not l.lstrip().startswith(("#", "-"))]
+    setup_py = app_dir / "setup.py"
+    if setup_py.is_file() and "erpnext" in setup_py.read_text().lower():
+        reqs.append("erpnext  # mentioned in setup.py")
+    return reqs, frappe_deps
+
+
+def inspect_app(app_dir: Path, name: str, frappe_version: str, known: set[str]) -> None:
+    """Fail if the app needs ERPNext, an app we don't ship, or a different Frappe."""
+    problems: list[str] = []
+    hooks = app_dir / name / "hooks.py"
+    if not hooks.is_file():
+        raise BuildError(f"{name}: {hooks.relative_to(app_dir)} not found (is 'name' the app's module name?)")
+    required = required_apps_from_hooks(hooks.read_text(), f"{name}/hooks.py")
+    for req in required:
+        if req in FORBIDDEN_APPS:
+            problems.append(f"hooks.py required_apps contains '{req}'")
+        elif req != "frappe" and req not in known:
+            problems.append(f"hooks.py requires app '{req}', which is not listed before it in apps.json")
+
+    reqs, frappe_deps = python_requirements(app_dir)
+    for r in reqs:
+        if _req_name(r) in FORBIDDEN_APPS or "/erpnext" in r.lower():
+            problems.append(f"Python dependency on ERPNext: {r.strip()}")
+    for dep_app, spec in frappe_deps.items():
+        if dep_app in FORBIDDEN_APPS:
+            problems.append(f"[tool.bench.frappe-dependencies] requires {dep_app} {spec}")
+        elif dep_app == "frappe":
+            ok = spec_allows(spec, frappe_version)
+            if ok is False:
+                problems.append(f"needs frappe {spec}, but the image pins frappe {frappe_version}")
+            elif ok is None:
+                log(f"{name}: cannot evaluate frappe spec '{spec}' here (no 'packaging'); checked again in the build")
+        elif dep_app not in known:
+            problems.append(f"[tool.bench.frappe-dependencies] requires app '{dep_app}', not in apps.json")
+
+    importers = []
+    pat = re.compile(r"^\s*(from\s+erpnext[\s.]|import\s+erpnext\b)", re.M)
+    for py in (app_dir / name).rglob("*.py"):
+        try:
+            if pat.search(py.read_text(errors="ignore")):
+                importers.append(str(py.relative_to(app_dir)))
+        except OSError:
+            pass
+    if importers:
+        shown = ", ".join(importers[:5]) + (" ..." if len(importers) > 5 else "")
+        problems.append(f"Python code imports erpnext ({len(importers)} file(s): {shown})")
+
+    if problems:
+        raise BuildError(
+            f"custom app '{name}' cannot work in an image without ERPNext:\n  - "
+            + "\n  - ".join(problems))
+    log(f"{name}: OK (required_apps={required or '[]'}, no ERPNext dependency)")
+
+
+def spec_allows(spec: str, version: str):
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+    except ModuleNotFoundError:
+        return None
+    return SpecifierSet(spec).contains(Version(version), prereleases=True)
+
+
+# --------------------------------------------------------------------------- git
+
+
+def git(app_dir: Path, *args: str, capture: bool = False) -> str:
+    # The only commands that get git_env() (the token, if one is configured).
+    return run(["git", "-C", str(app_dir), *args], capture=capture, env=git_env())
+
+
+def verify_head(app_dir: Path, pin: dict) -> None:
+    head = git(app_dir, "rev-parse", "HEAD", capture=True)
+    if head != pin["commit"]:
+        raise BuildError(f"{pin['name']}: HEAD {head} != pinned {pin['commit']}")
+    log(f"{pin['name']}: HEAD verified = {head}")
+
+
+def ensure_commit(app_dir: Path, pin: dict) -> bool:
+    """Make app_dir's HEAD the pinned commit. Returns True if a checkout was needed."""
+    head = git(app_dir, "rev-parse", "HEAD", capture=True)
+    changed = False
+    if head != pin["commit"]:
+        log(f"{pin['name']}: {pin['branch']} is at {head[:12]}, fetching pinned {pin['commit'][:12]}")
+        remote = git(app_dir, "remote", capture=True).split()[0]
+        git(app_dir, "fetch", "--depth=1", "--no-tags", remote, pin["commit"])
+        git(app_dir, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+        changed = True
+    verify_head(app_dir, pin)
+    return changed
+
+
+def fetch_at_commit(url: str, commit: str, dest: Path) -> None:
+    dest.mkdir(parents=True)
+    git(dest, "init", "--quiet")
+    git(dest, "fetch", "--quiet", "--depth=1", "--filter=blob:none", url, commit)
+    git(dest, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    head = git(dest, "rev-parse", "HEAD", capture=True)
+    if head != commit:
+        raise BuildError(f"{url}: fetched {head}, expected {commit}")
+
+
+def fetch_source(pin: dict, dest: Path) -> None:
+    """Full checkout of the pinned commit, on a local branch named like the pin's branch (what
+    `bench get-app --branch` clones from it). No remote is configured: nothing to leak."""
+    dest.mkdir(parents=True)
+    git(dest, "init", "--quiet")
+    git(dest, "fetch", "--quiet", "--depth=1", "--no-tags", pin["url"], pin["commit"])
+    git(dest, "checkout", "--quiet", "-B", pin["branch"], "FETCH_HEAD")
+    verify_head(dest, pin)
+
+
+def strip_git(apps_dir: Path) -> None:
+    for d in apps_dir.glob("*/.git"):
+        shutil.rmtree(d) if d.is_dir() else d.unlink()
+
+
+# --------------------------------------------------------------------------- bench checks
+
+
+def bench_frappe_version() -> str:
+    return frappe_version_from_source((BENCH / "apps/frappe/frappe/__init__.py").read_text())
+
+
+def assert_bench_apps(expected: list[str]) -> None:
+    on_disk = sorted(p.name for p in (BENCH / "apps").iterdir() if p.is_dir())
+    apps_txt = [l.strip() for l in (BENCH / "sites/apps.txt").read_text().splitlines() if l.strip()]
+    bad = (set(on_disk) | set(apps_txt)) & FORBIDDEN_APPS
+    if bad:
+        raise BuildError(f"forbidden app(s) {sorted(bad)} ended up in apps/ or sites/apps.txt")
+    if on_disk != sorted(expected):
+        raise BuildError(f"apps/ contains {on_disk}, expected {sorted(expected)}")
+    if apps_txt != expected:
+        raise BuildError(f"sites/apps.txt is {apps_txt}, expected {expected}")
+    log(f"apps verified: {expected}")
+
+
+# --------------------------------------------------------------------------- node_modules pruning
+
+ASSET_REF = re.compile(r"assets/([a-z][a-z0-9_]*)/node_modules/((?:@[\w.-]+/)?[\w.-]+)((?:/[\w.@+-]+)*/?)")
+REQUIRE = re.compile(r"""(?:require\(\s*|from\s+|import\s+)['"]([^'"./][^'"]*)['"]""")
+SOURCE_EXT = {".js", ".mjs", ".cjs", ".ts", ".vue", ".html", ".py", ".jinja", ".jinja2", ".md"}
+SKIP_DIRS = {"node_modules", ".git", "dist", "__pycache__", "tests", "cypress"}
+
+
+def iter_sources(root: Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for f in filenames:
+            if Path(f).suffix in SOURCE_EXT:
+                yield Path(dirpath) / f
+
+
+def node_builtins() -> set[str]:
+    out = subprocess.run(["node", "-p", "require('module').builtinModules.join('\\n')"],
+                         text=True, capture_output=True, check=True, env=tool_env()).stdout
+    return set(out.split())
+
+
+def pkg_name(spec: str) -> str:
+    parts = spec.split("/")
+    return "/".join(parts[:2]) if spec.startswith("@") else parts[0]
+
+
+def asset_references(bench: Path) -> dict[str, list[tuple[str, str]]]:
+    """app -> [(package, full path after node_modules/)] referenced as /assets/<app>/node_modules/..."""
+    refs: dict[str, list[tuple[str, str]]] = {}
+    for app in (bench / "apps").iterdir():
+        for f in iter_sources(app):
+            for m in ASSET_REF.finditer(f.read_text(errors="ignore")):
+                refs.setdefault(m.group(1), []).append((m.group(2), m.group(2) + m.group(3)))
+    return refs
+
+
+def runtime_requires(app_dir: Path, builtins: set[str]) -> set[str]:
+    """Bare packages required by frappe's Node runtime (socketio)."""
+    files = [app_dir / "socketio.js", app_dir / "node_utils.js"]
+    files += [p for p in (app_dir / "realtime").rglob("*.js") if "node_modules" not in p.parts] \
+        if (app_dir / "realtime").is_dir() else []
+    pkgs = set()
+    for f in files:
+        if f.is_file():
+            for m in REQUIRE.finditer(f.read_text()):
+                spec = m.group(1)
+                if spec.startswith("node:") or pkg_name(spec) in builtins:
+                    continue
+                pkgs.add(pkg_name(spec))
+    return pkgs
+
+
+def dependency_closure(nm: Path, roots: set[str]) -> set[str]:
+    keep, todo = set(), list(roots)
+    while todo:
+        name = todo.pop()
+        if name in keep:
+            continue
+        pdir = nm / name
+        if not pdir.is_dir():
+            raise BuildError(f"node package '{name}' is needed at runtime but missing from {nm}")
+        keep.add(name)
+        try:
+            meta = json.loads((pdir / "package.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        deps = {**meta.get("dependencies", {}), **meta.get("optionalDependencies", {}),
+                **meta.get("peerDependencies", {})}
+        for dep in deps:
+            # A dependency nested under the package itself is kept with it.
+            if (pdir / "node_modules" / dep).is_dir():
+                continue
+            if (nm / dep).is_dir():
+                todo.append(dep)
+            elif dep in meta.get("dependencies", {}):
+                raise BuildError(f"'{name}' needs '{dep}', which is not installed")
+    return keep
+
+
+def du(path: Path) -> int:
+    total = 0
+    for dirpath, _, files in os.walk(path):
+        for f in files:
+            fp = os.path.join(dirpath, f)
+            if not os.path.islink(fp):
+                total += os.path.getsize(fp)
+    return total
+
+
+def prune_node_modules(app: str, extra_keep: set[str] = frozenset()) -> None:
+    app_dir = BENCH / "apps" / app
+    nm = app_dir / "node_modules"
+    if not nm.is_dir():
+        return
+    refs = asset_references(BENCH).get(app, [])
+    roots = {pkg for pkg, _ in refs} | set(extra_keep)
+    if app == "frappe":
+        roots |= runtime_requires(app_dir, node_builtins())
+    keep = dependency_closure(nm, roots)
+    before = du(nm)
+    if not keep:
+        shutil.rmtree(nm)
+        log(f"{app}: node_modules removed ({before / 1e6:.0f} MB), nothing needed at runtime")
+        return
+    removed = 0
+    for entry in list(nm.iterdir()):
+        if entry.name.startswith("@") and entry.is_dir():
+            for sub in list(entry.iterdir()):
+                if f"{entry.name}/{sub.name}" not in keep:
+                    shutil.rmtree(sub) if sub.is_dir() and not sub.is_symlink() else sub.unlink()
+                    removed += 1
+            if not any(entry.iterdir()):
+                entry.rmdir()
+        elif entry.name not in keep:
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+            removed += 1
+    for _, full in refs:
+        if "{" not in full and not (nm / full).exists():
+            raise BuildError(f"{app}: /assets/{app}/node_modules/{full} is referenced but missing after pruning")
+    log(f"{app}: node_modules {before / 1e6:.0f} MB -> {du(nm) / 1e6:.0f} MB; "
+        f"kept {len(keep)} packages, removed {removed}; runtime roots: {sorted(roots)}")
+
+
+# --------------------------------------------------------------------------- snapshots / delta
+
+
+def snapshot(paths: list[Path]) -> dict[str, tuple]:
+    snap: dict[str, tuple] = {}
+    for root in paths:
+        if root.is_file() or root.is_symlink():
+            items = [root]
+        elif root.is_dir():
+            items = []
+            for dirpath, dirnames, files in os.walk(root):
+                for n in dirnames:
+                    if os.path.islink(os.path.join(dirpath, n)):
+                        items.append(Path(dirpath) / n)
+                items += [Path(dirpath) / f for f in files]
+        else:
+            continue
+        for p in items:
+            rel = str(p.relative_to(BENCH))
+            if p.is_symlink():
+                snap[rel] = ("link", os.readlink(p))
+            else:
+                h = hashlib.sha256(p.read_bytes()).hexdigest()
+                snap[rel] = ("file", h, p.stat().st_mode & 0o7777)
+    return snap
+
+
+def copy_into_delta(rel: str, dest_rel: str | None = None) -> None:
+    src, dst = BENCH / rel, DELTA / (dest_rel or rel)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        if dst.is_symlink() or dst.exists():
+            dst.unlink()
+        os.symlink(os.readlink(src), dst)
+    elif src.is_dir():
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dst)
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_core() -> None:
+    pin = {k: os.environ[f"FRAPPE_{k.upper()}"] for k in ("url", "branch", "commit")}
+    pin["name"] = "frappe"
+    # Frappe is public: no token in this stage (none is mounted, and none is read).
+    run(["bench", "init", "--frappe-path", pin["url"], "--frappe-branch", pin["branch"],
+         "--no-procfile", "--no-backups", "--skip-redis-config-generation", "--skip-assets",
+         "--verbose", str(BENCH)], cwd=BENCH.parent)
+    if ensure_commit(BENCH / "apps/frappe", pin):
+        run(["bench", "setup", "requirements", "frappe"], cwd=BENCH)
+    # FRAPPE_DOCKER_BUILD=1 (set in the Containerfile) skips the Redis cache update.
+    run(["bench", "build", "--apps", "frappe"], cwd=BENCH)
+    (BENCH / "sites/common_site_config.json").write_text("{}\n")
+    assert_bench_apps(["frappe"])
+    strip_git(BENCH / "apps")
+    log(f"core done: frappe {bench_frappe_version()} at {pin['commit']}")
+
+
+def cmd_finalize_core() -> None:
+    """Runtime copy of the core bench: prune node_modules, bake assets outside sites/."""
+    extra = {p.strip() for p in os.environ.get("FRAPPE_NODE_MODULES_KEEP", "").split(",") if p.strip()}
+    prune_node_modules("frappe", extra)
+    assets = BENCH / "sites/assets"
+    shutil.copytree(assets, BENCH / "assets", symlinks=True)
+    shutil.rmtree(assets)
+    for cache in BENCH.parent.glob(".cache"):
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def cmd_fetch_custom() -> None:
+    """Build step 1 (the only one with the token secret mounted): run nothing but git.
+    Checks out every custom app at its pinned commit into SRC/<name>."""
+    apps = custom_pins_from_env()
+    configure_git_auth()
+    if any(a.get("private") for a in apps) and not _TOKEN:
+        raise BuildError("apps.json has private apps but no token was given (secret id=git_token)")
+    if SRC.exists():
+        shutil.rmtree(SRC)
+    SRC.mkdir(parents=True)
+    for pin in apps:
+        fetch_source(pin, SRC / pin["name"])
+    log(f"fetched {len(apps)} custom app(s) into {SRC}")
+
+
+def record_resolution(apps: list[dict]) -> None:
+    """sites/apps.json: the pinned branch and commit for each custom app (bench's own schema;
+    it has no URL field), never the local checkout path."""
+    path = BENCH / "sites/apps.json"
+    states = json.loads(path.read_text())
+    for pin in apps:
+        state = states.get(pin["name"])
+        if state is None:
+            raise BuildError(f"sites/apps.json has no entry for {pin['name']}")
+        state["resolution"] = {"commit_hash": pin["commit"], "branch": pin["branch"]}
+    text = json.dumps(states, indent=4)
+    if str(SRC) in text:
+        raise BuildError(f"sites/apps.json mentions the local checkout path {SRC}")
+    path.write_text(text)
+
+
+def cmd_custom() -> None:
+    """Build step 2 (no secret mounted): bench get-app from the local checkouts of step 1.
+    bench/pip/uv/yarn/build backends get tool_env(): no token, no GIT_CONFIG_*."""
+    apps = custom_pins_from_env()
+    lock = os.environ.get("APPS_LOCK", "")
+    frappe_version = bench_frappe_version()
+    tracked = [BENCH / "env", BENCH / "sites/assets", BENCH / "sites/apps.txt", BENCH / "sites/apps.json"]
+    before = snapshot(tracked)
+    expected, known = ["frappe"], {"frappe"}
+    for pin in apps:
+        name, src = pin["name"], SRC / pin["name"]
+        if not (src / ".git").is_dir():
+            raise BuildError(f"{src} is missing: run 'bench_apps.py fetch-custom' first")
+        verify_head(src, pin)
+        # Inspect before any of the app's code (build backend, yarn scripts) runs.
+        inspect_app(src, name, frappe_version, known)
+        run(["bench", "get-app", "--branch", pin["branch"], "--skip-assets", str(src)], cwd=BENCH)
+        app_dir = BENCH / "apps" / name
+        if not app_dir.is_dir():
+            raise BuildError(f"bench get-app {src} did not create apps/{name}; fix 'name' in apps.json")
+        verify_head(app_dir, pin)
+        inspect_app(app_dir, name, frappe_version, known)
+        expected.append(name)
+        known.add(name)
+    if apps:
+        record_resolution(apps)
+        run(["bench", "build", "--apps", ",".join(expected[1:])], cwd=BENCH)
+    assert_bench_apps(expected)
+    strip_git(BENCH / "apps")
+    if SRC.exists():
+        shutil.rmtree(SRC)
+    for name in expected[1:]:
+        prune_node_modules(name)
+
+    after = snapshot(tracked)
+    gone = sorted(k for k in before if k not in after and k.startswith("env/"))
+    if gone:
+        raise BuildError("custom apps removed/upgraded packages that Frappe installed; that would leave "
+                         "two versions in the image. Align the app's pins with frappe's. Removed:\n  "
+                         + "\n  ".join(gone[:30]))
+    if DELTA.exists():
+        shutil.rmtree(DELTA)
+    DELTA.mkdir(parents=True)
+    changed_files = [k for k, v in after.items() if before.get(k) != v]
+    for rel in changed_files:
+        # sites/assets lives at <bench>/assets in the final image (upstream layout).
+        dest = "assets/" + rel.removeprefix("sites/assets/") if rel.startswith("sites/assets/") else rel
+        copy_into_delta(rel, dest)
+    for name in expected[1:]:
+        copy_into_delta(f"apps/{name}")
+    if lock:
+        # Upstream URLs and commits from apps.json (validated on the host), not local paths.
+        (DELTA / "apps.lock.json").write_text(json.dumps(json.loads(lock), indent=2) + "\n")
+    log(f"custom layer: apps {expected[1:] or 'none'}, {len(changed_files)} changed bench files, "
+        f"{du(DELTA) / 1e6:.1f} MB")
+
+
+def cmd_validate(path: str) -> None:
+    apps = load_lock(path)
+    log(f"apps.json OK: {', '.join(a['name'] for a in apps)}")
+
+
+def cmd_precheck(path: str) -> None:
+    """Before building: fetch each custom app at its pinned commit and inspect it."""
+    apps = load_lock(path)
+    configure_git_auth()
+    with tempfile.TemporaryDirectory() as tmp:
+        frappe = apps[0]
+        fdir = Path(tmp) / "frappe"
+        fetch_at_commit(frappe["url"], frappe["commit"], fdir)
+        version = frappe_version_from_source((fdir / "frappe/__init__.py").read_text())
+        log(f"frappe {version} at {frappe['commit'][:12]}")
+        known = {"frappe"}
+        if len(apps) == 1:
+            log("WARNING: no custom apps in apps.json; the image will contain Frappe only")
+        for pin in apps[1:]:
+            d = Path(tmp) / pin["name"]
+            fetch_at_commit(pin["url"], pin["commit"], d)
+            inspect_app(d, pin["name"], version, known)
+            known.add(pin["name"])
+    log("precheck passed")
+
+
+def cmd_build_args(path: str) -> None:
+    """Print KEY=VALUE lines used by scripts/build.sh and CI."""
+    apps = load_lock(path)
+    frappe, custom = apps[0], apps[1:]
+    lock = json.dumps(apps, separators=(",", ":"), sort_keys=True)
+    pin7 = custom[0]["commit"][:7] if len(custom) == 1 else \
+        ("core" if not custom else hashlib.sha256(lock.encode()).hexdigest()[:7])
+    out = {
+        "FRAPPE_URL": frappe["url"], "FRAPPE_BRANCH": frappe["branch"], "FRAPPE_COMMIT": frappe["commit"],
+        "CUSTOM_APPS": json.dumps(custom, separators=(",", ":"), sort_keys=True),
+        "APPS_LOCK": lock,
+        "APP_NAMES": " ".join(a["name"] for a in apps),
+        "PIN7": pin7,
+        "HAS_PRIVATE": "1" if any(a.get("private") for a in custom) else "0",
+    }
+    for k, v in out.items():
+        if any(c in v for c in "\r\n\0"):
+            raise BuildError(f"build-args: {k} would span several lines")
+        print(f"{k}={v}")
+
+
+def main(argv: list[str]) -> None:
+    cmds = {"core": cmd_core, "finalize-core": cmd_finalize_core, "fetch-custom": cmd_fetch_custom,
+            "custom": cmd_custom}
+    host_cmds = {"validate": cmd_validate, "precheck": cmd_precheck, "build-args": cmd_build_args}
+    if len(argv) >= 2 and argv[1] in cmds:
+        cmds[argv[1]]()
+    elif len(argv) == 3 and argv[1] in host_cmds:
+        host_cmds[argv[1]](argv[2])
+    else:
+        raise SystemExit(f"usage: {argv[0]} core|finalize-core|fetch-custom|custom | "
+                         "validate|precheck|build-args APPS_JSON")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

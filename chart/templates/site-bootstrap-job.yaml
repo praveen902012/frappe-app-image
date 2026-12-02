@@ -1,0 +1,110 @@
+{{- include "frappe-apps.guardrails" . }}
+{{- if .Values.site.bootstrap.enabled }}
+{{- /*
+Creates the site once. Never part of install/upgrade: render it on demand with
+  helm template ... --set site.bootstrap.enabled=true --show-only templates/site-bootstrap-job.yaml
+Passwords come from Secrets only (as environment variables, never as arguments). Idempotent: an existing site is left untouched (no --force).
+Afterwards it verifies that `bench --site <site> list-apps` does not list erpnext.
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "frappe-apps.bootstrapJobName" . | quote }}
+  labels: {{- include "frappe-apps.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ int .Values.site.bootstrap.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frappe-apps-create-site
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.site.bootstrap.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: create-site
+          image: {{ include "frappe-apps.image" . | quote }}
+          imagePullPolicy: {{ .Values.erpnext.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          # "$@" holds one --install-app=<app> per site.bootstrap.installApps entry.
+          # No password is ever on a command line: the site is created by a Python step (bench's
+          # own interpreter) that reads DB_ROOT_PASSWORD / ADMIN_PASSWORD from its environment and
+          # calls frappe.installer._new_site, as `bench new-site` does (Frappe v16.35.0).
+          command:
+            - bash
+            - -ec
+            - |
+              for arg in "$@"; do
+                app=${arg#--install-app=}
+                if [ "$app" = erpnext ]; then echo "GUARDRAIL: refusing to install erpnext" >&2; exit 1; fi
+                test -d "apps/$app" || { echo "app $app is not in this image (apps/)" >&2; exit 1; }
+              done
+              if [ -e apps/erpnext ]; then echo "GUARDRAIL: image contains apps/erpnext" >&2; exit 1; fi
+              if [ -f "sites/$SITE_NAME/site_config.json" ]; then
+                echo "Site $SITE_NAME already exists; no changes made"
+              else
+                echo "new site $SITE_NAME $*"
+                bench_dir=$PWD
+                (cd sites && exec "$bench_dir/env/bin/python" -c "$NEW_SITE_PY" "$@")
+              fi
+              unset DB_ROOT_PASSWORD ADMIN_PASSWORD
+              apps=$(bench --site "$SITE_NAME" list-apps)
+              echo "$apps"
+              if printf '%s\n' "$apps" | grep -qi erpnext; then
+                echo "GUARDRAIL: site $SITE_NAME lists erpnext" >&2
+                exit 1
+              fi
+            - create-site
+          args:
+            {{- range .Values.site.bootstrap.installApps }}
+            - {{ printf "--install-app=%s" . | quote }}
+            {{- else }} []
+            {{- end }}
+          env:
+            - name: SITE_NAME
+              value: {{ .Values.site.name | quote }}
+            - name: NEW_SITE_PY
+              value: {{ .Files.Get "files/new_site.py" | quote }}
+            - name: DB_HOST
+              value: {{ .Values.erpnext.dbHost | quote }}
+            - name: DB_PORT
+              value: {{ .Values.erpnext.dbPort | quote }}
+            - name: DB_ROOT_USER
+              value: {{ .Values.erpnext.dbRootUser | quote }}
+            - name: DB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "frappe-apps.dbSecretName" . | quote }}
+                  key: {{ .Values.database.secretKey | quote }}
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "frappe-apps.adminSecretName" . | quote }}
+                  key: {{ .Values.site.bootstrap.adminSecretKey | quote }}
+          resources: {{ toYaml .Values.site.bootstrap.resources | nindent 12 }}
+          volumeMounts:
+            - name: sites
+              mountPath: /home/frappe/frappe-bench/sites
+      volumes:
+        - name: sites
+          persistentVolumeClaim:
+            claimName: {{ .Values.storage.sites.name | quote }}
+      {{- with .Values.erpnext.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

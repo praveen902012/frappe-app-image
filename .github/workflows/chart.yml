@@ -1,0 +1,109 @@
+name: Chart
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - chart/**
+      - .github/workflows/chart.yml
+  pull_request:
+    paths:
+      - chart/**
+      - .github/workflows/chart.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # helm-v4.3.2-linux-amd64.tar.gz, sha256 from https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz.sha256sum
+  HELM_VERSION: v4.3.2
+  HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install helm (pinned, sha256-verified)
+        run: |
+          tarball="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$tarball" "https://get.helm.sh/$tarball"
+          echo "$HELM_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/helm"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/helm" --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP/helm" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/helm/helm" version
+
+      - name: Lint, render both values files, guardrail negative tests
+        run: chart/tests/guardrails.sh
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install helm (pinned, sha256-verified)
+        run: |
+          tarball="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$tarball" "https://get.helm.sh/$tarball"
+          echo "$HELM_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/helm"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/helm" --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP/helm" >> "$GITHUB_PATH"
+
+      - name: Package and push to oci://ghcr.io/<owner>/charts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          repo="oci://ghcr.io/$owner/charts"
+          version=$(awk '$1 == "version:" {print $2; exit}' chart/Chart.yaml)
+          printf %s "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Chart versions are immutable: the deployer pins chart_version and the chart's sha256.
+          # Push only after a CONFIRMED not-found; any other error (auth, network, rate limit)
+          # fails the job rather than risking an overwrite. Bump chart/Chart.yaml for a new version.
+          set +e
+          helm show chart "$repo/frappe-apps" --version "$version" > /dev/null 2> build-show.err
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::frappe-apps $version already exists in $repo; bump version in chart/Chart.yaml"
+            exit 1
+          fi
+          if ! grep -Eqi '(: not found$|manifest unknown|name unknown|404 not found)' build-show.err; then
+            echo "::error::could not confirm that frappe-apps $version is absent from $repo (helm show chart exit $rc); not pushing"
+            cat build-show.err
+            exit 1
+          fi
+          mkdir -p build/chart
+          helm package chart -d build/chart
+          tgz="build/chart/frappe-apps-$version.tgz"
+          # The deployer's chart_digest: sha256 of the chart package (helm pull returns this blob).
+          chart_digest="sha256:$(sha256sum "$tgz" | cut -d' ' -f1)"
+          helm push "$tgz" "$repo" 2>&1 | tee build/chart/push.txt
+          digest=$(awk '/^Digest:/ {print $2}' build/chart/push.txt)
+          {
+            echo "## Chart"
+            echo "Pushed \`$repo/frappe-apps:$version\` (OCI manifest \`$digest\`)"
+            echo
+            echo "frappe-deployer: \`chart_ref=$repo/frappe-apps\`, \`chart_version=$version\`, \`chart_digest=$chart_digest\`"
+            echo
+            echo "The deployer's runner pulls the chart anonymously: make the GHCR package \`charts/frappe-apps\` public."
+            echo
+            echo '```sh'
+            echo "helm install frappe-apps $repo/frappe-apps --version $version -n frappe-apps --create-namespace -f values.16x.local.yaml"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,226 @@
+# frappe-apps: Frappe framework + custom apps (no ERPNext), built by this repository's Containerfile.
+# Generic defaults. Copy values.16x.example.yaml (or write your own *.local.yaml, ignored by Git)
+# and set at least: site.name, erpnext.image.repository, erpnext.image.tag, the ingress host.
+#
+# Names. Every object this wrapper creates and every upstream workload is named after
+# erpnext.fullnameOverride (<fullname>-gunicorn, <fullname>-mariadb, ...). Valkey services are named
+# after the Helm release (<release>-valkey-cache, <release>-valkey-queue). Keep
+# erpnext.fullnameOverride equal to the release name unless you have a reason not to.
+#
+# Guardrails (frappe-apps.guardrails in templates/_helpers.tpl, rendered with `fail`): the chart
+# refuses to render for namespace "erpnext", release "frappe", an image tag without @sha256 (unless
+# allowMutableTag), the frappe/erpnext image, erpnext in site.bootstrap.installApps, sidecars or
+# initContainers, any upstream job or bundled database/cache other than the pinned Valkey, and
+# Redis/database hosts outside the release namespace. See README.md.
+
+# Allow erpnext.image.tag without "@sha256:<digest>". Only for local experiments.
+allowMutableTag: false
+
+site:
+  # Site directory name and Host header (required).
+  name: ""
+  bootstrap:
+    # Rendered on demand only (helm template --show-only, see README); never by install/upgrade.
+    enabled: false
+    # Apps installed into the new site after frappe, in order (one --install-app=<app> argument each).
+    # Every entry must exist in the image's apps/ directory. "erpnext" is refused.
+    installApps: []
+    # Default: <fullname>-create-site
+    jobName: ""
+    # Secret with the Administrator password. Default name: <fullname>-admin
+    adminSecretName: ""
+    adminSecretKey: password
+    # Upper bound for the Job (site creation with several apps can take a while). The deployer's
+    # runner waits the same time (BOOTSTRAP_TIMEOUT_SECONDS in frappe_deployer.deploy).
+    activeDeadlineSeconds: 2400
+    nodeSelector: {}
+    resources:
+      requests: {cpu: 250m, memory: 512Mi}
+      limits: {memory: 2Gi}
+
+storage:
+  sites:
+    # Must equal erpnext.persistence.worker.existingClaim (checked).
+    name: frappe-apps-sites
+    size: 20Gi
+    # Empty: the cluster's default StorageClass.
+    storageClassName: ""
+    # RWO: every pod that mounts the sites volume must run on one node (pin them with nodeSelector).
+    accessModes: [ReadWriteOnce]
+
+database:
+  # Wrapper MariaDB StatefulSet (restricted Pod Security compatible). Disable for an external DB and
+  # point erpnext.dbHost at it.
+  enabled: true
+  image: docker.io/library/mariadb:10.11.19@sha256:e5fe75b2b9de0eb9f6f9a4d9c97272fb3a7480e389ccd487a786bab2a12cc0d7
+  nodeSelector: {}
+  # Secret with the MariaDB root password. Default name: <fullname>-db. Created by you, never by the chart.
+  secretName: ""
+  secretKey: mariadb-root-password
+  # Empty: the cluster's default StorageClass.
+  storageClassName: ""
+  size: 20Gi
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 2Gi}
+
+configure:
+  nodeSelector: {}
+
+# Values for the vendored upstream chart (frappe/erpnext 8.0.80, the generic Frappe chart).
+erpnext:
+  fullnameOverride: frappe-apps
+  image:
+    # Image built by this repository, e.g. ghcr.io/<owner>/frappe-apps (required, lowercase).
+    repository: ""
+    # "<tag>@sha256:<64 hex>" (required). The upstream templates emit repository:tag, which accepts it.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # List of {name: <kubernetes.io/dockerconfigjson Secret in the release namespace>}.
+  imagePullSecrets: []
+  # The upstream chart's ServiceAccount cannot disable token automount; this chart creates
+  # <fullname> itself (templates/serviceaccount.yaml, automountServiceAccountToken: false) and the
+  # upstream workloads use it. name must equal erpnext.fullnameOverride (checked).
+  serviceAccount:
+    create: false
+    name: frappe-apps
+  persistence:
+    worker:
+      enabled: true
+      existingClaim: frappe-apps-sites
+      accessModes: [ReadWriteOnce]
+      size: 20Gi
+    logs:
+      enabled: false
+  ingress:
+    enabled: false
+    className: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+    # When enabled, site.name must be one of these hosts (checked).
+    hosts:
+      - host: frappe.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: frappe-apps-tls
+        hosts: [frappe.example.com]
+  mariadb-sts:
+    enabled: false
+  mariadb-subchart:
+    enabled: false
+  postgresql-sts:
+    enabled: false
+  # Must be <fullname>-mariadb while database.enabled (checked).
+  dbHost: frappe-apps-mariadb
+  dbRootUser: root
+  dbPort: 3306
+  externalRedis:
+    cache: ""
+    queue: ""
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: {type: RuntimeDefault}
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities: {add: [], drop: [ALL]}
+  valkey-cache:
+    enabled: true
+    # Pinned by digest (multi-arch index); the guardrails refuse any other valkey image.
+    image: {registry: docker.io, repository: valkey/valkey, tag: "7.2.14@sha256:ef0f9fb533b1f06fb7aba6478d758ca1c077d49e2bcb2b4365a4ea7f50b6d42e"}
+    podSecurityContext:
+      seccompProfile: {type: RuntimeDefault}
+    securityContext:
+      allowPrivilegeEscalation: false
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 512Mi}
+  valkey-queue:
+    enabled: true
+    # Pinned by digest (multi-arch index); the guardrails refuse any other valkey image.
+    image: {registry: docker.io, repository: valkey/valkey, tag: "7.2.14@sha256:ef0f9fb533b1f06fb7aba6478d758ca1c077d49e2bcb2b4365a4ea7f50b6d42e"}
+    podSecurityContext:
+      seccompProfile: {type: RuntimeDefault}
+    securityContext:
+      allowPrivilegeEscalation: false
+    dataStorage:
+      enabled: true
+      requestedSize: 4Gi
+      accessModes: [ReadWriteOnce]
+      keepPvc: true
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 512Mi}
+  nginx:
+    replicaCount: 1
+    nodeSelector: {}
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 512Mi}
+  socketio:
+    replicaCount: 1
+    nodeSelector: {}
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 512Mi}
+    # A Service named <x>-socketio makes Kubernetes inject <X>_SOCKETIO_PORT=tcp://<ip>:9000 into
+    # every pod; with the name "frappe" that is FRAPPE_SOCKETIO_PORT, which socketio.js reads as its
+    # listen port. The image needs an explicit FRAPPE_SOCKETIO_PORT=9000 whatever the name.
+    envVars:
+      - {name: FRAPPE_SOCKETIO_PORT, value: "9000"}
+  worker:
+    gunicorn:
+      replicaCount: 1
+      nodeSelector: {}
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {memory: 2Gi}
+    scheduler:
+      replicaCount: 1
+      nodeSelector: {}
+      resources:
+        requests: {cpu: 50m, memory: 128Mi}
+        limits: {memory: 512Mi}
+    default:
+      replicaCount: 1
+      nodeSelector: {}
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {memory: 1Gi}
+    short:
+      replicaCount: 1
+      nodeSelector: {}
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {memory: 1Gi}
+    long:
+      replicaCount: 1
+      nodeSelector: {}
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {memory: 1Gi}
+  # Upstream jobs stay off: the wrapper's configure and site-bootstrap Jobs replace them.
+  # createSite/createMultipleSites default to installApps: [erpnext] upstream; enabling either fails.
+  jobs:
+    volumePermissions: {enabled: false}
+    configure:
+      enabled: false
+      fixVolume: false
+    createSite:
+      enabled: false
+      installApps: []
+    createMultipleSites:
+      enabled: false
+      sites: []
+    migrate: {enabled: false}
+    migrateMultipleSites: {enabled: false}
+    dropSite: {enabled: false}
+    dropMultipleSites: {enabled: false}
+    backup: {enabled: false}
+    backupMultipleSites: {enabled: false}
+    clearCache: {enabled: false}
+    custom: {enabled: false}

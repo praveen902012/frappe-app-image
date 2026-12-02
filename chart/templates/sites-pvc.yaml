@@ -1,0 +1,16 @@
+{{- include "frappe-apps.guardrails" . }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Values.storage.sites.name | quote }}
+  labels: {{- include "frappe-apps.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: {{ toYaml .Values.storage.sites.accessModes | nindent 4 }}
+  {{- with .Values.storage.sites.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.sites.size | quote }}

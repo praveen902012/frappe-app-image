@@ -1,0 +1,68 @@
+{{- include "frappe-apps.guardrails" . }}
+{{- $image := include "frappe-apps.image" . }}
+{{- $config := printf "%s:%v:%s:%s:%s" .Values.erpnext.dbHost .Values.erpnext.dbPort (include "frappe-apps.redisCache" .) (include "frappe-apps.redisQueue" .) $image }}
+{{- /* Name changes with the configuration or image, so Helm runs it again after such a change. */}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "frappe-apps.fullname" . }}-configure-{{ $config | sha256sum | trunc 8 }}
+  labels: {{- include "frappe-apps.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frappe-apps-configure
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.configure.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: configure
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.erpnext.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: [bash, -ec]
+          args:
+            - |
+              if [ -e apps/erpnext ]; then
+                echo "GUARDRAIL: this image contains apps/erpnext; frappe-apps refuses ERPNext images" >&2
+                exit 1
+              fi
+              ls -1 apps > sites/apps.txt
+              test -f sites/common_site_config.json || echo '{}' > sites/common_site_config.json
+              bench set-config -gp db_port "$DB_PORT"
+              bench set-config -g db_host "$DB_HOST"
+              bench set-config -g redis_cache "$REDIS_CACHE"
+              bench set-config -g redis_queue "$REDIS_QUEUE"
+              bench set-config -g redis_socketio "$REDIS_QUEUE"
+              bench set-config -gp socketio_port 9000
+          env:
+            - {name: DB_HOST, value: {{ .Values.erpnext.dbHost | quote }}}
+            - {name: DB_PORT, value: {{ .Values.erpnext.dbPort | quote }}}
+            - {name: REDIS_CACHE, value: {{ include "frappe-apps.redisCache" . | quote }}}
+            - {name: REDIS_QUEUE, value: {{ include "frappe-apps.redisQueue" . | quote }}}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - name: sites
+              mountPath: /home/frappe/frappe-bench/sites
+      volumes:
+        - name: sites
+          persistentVolumeClaim:
+            claimName: {{ .Values.storage.sites.name | quote }}
+      {{- with .Values.erpnext.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}

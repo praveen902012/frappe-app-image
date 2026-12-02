@@ -1,0 +1,15 @@
+[
+  {
+    "name": "frappe",
+    "url": "https://github.com/frappe/frappe",
+    "branch": "v16.35.0",
+    "commit": "012667b9c4e7f66d5e1ff5858d2e922331d4300a"
+  },
+  {
+    "name": "frappe_deployer",
+    "url": "https://github.com/praveen902012/frappe_deployer",
+    "branch": "main",
+    "commit": "19e3eb09955b0eef3efbe3cbac67e3ba89c37c40",
+    "private": true
+  }
+]

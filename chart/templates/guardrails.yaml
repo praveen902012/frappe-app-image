@@ -1,0 +1,2 @@
+{{- /* Renders nothing; fails the render when a guardrail in _helpers.tpl is violated. */ -}}
+{{- include "frappe-apps.guardrails" . -}}

@@ -1,0 +1,79 @@
+# Example for a NEW release on cluster 16X:
+#   release frappe-apps, namespace frappe-apps, site apps.206-51-227-68.sslip.io.
+# It never touches the existing ERPNext release (release "frappe", namespace "erpnext").
+#
+# Copy to values.16x.local.yaml (ignored by Git) and replace the image placeholders with the
+# reference printed by the image build (GitHub Actions summary: repository + "tag@sha256:digest").
+# The placeholders fail the chart's guardrails on purpose until they are replaced.
+#
+# Everything that mounts the sites volume (RWO) is pinned to cp1, the node with the cluster's
+# Longhorn disk, like the user's ERPNext values.16x.local.yaml. MariaDB uses local-path on cp1.
+
+site:
+  name: apps.206-51-227-68.sslip.io
+  bootstrap:
+    # Custom apps from apps.json (frappe itself is always installed). Example:
+    # installApps: [my_app, other_app]
+    installApps: []
+    nodeSelector: {kubernetes.io/hostname: cp1}
+
+storage:
+  sites:
+    name: frappe-apps-sites
+    storageClassName: longhorn
+    accessModes: [ReadWriteOnce]
+
+configure:
+  nodeSelector: {kubernetes.io/hostname: cp1}
+
+database:
+  nodeSelector: {kubernetes.io/hostname: cp1}
+  # Plain disk on cp1: no Longhorn replica or backup, ~10x lower fsync latency.
+  # Back the database up with `bench backup` / mariadb-dump.
+  storageClassName: local-path
+
+erpnext:
+  fullnameOverride: frappe-apps
+  image:
+    # REPLACE: your lowercased GitHub owner, e.g. ghcr.io/acme/frappe-apps
+    repository: ghcr.io/OWNER/frappe-apps
+    # REPLACE: "<tag>@sha256:<64 hex digest>" from the image build summary
+    tag: REPLACE_WITH_TAG@sha256:REPLACE_WITH_DIGEST
+  # For a private GHCR package: create a docker-registry Secret in frappe-apps and list it here.
+  # imagePullSecrets:
+  #   - name: ghcr-pull
+  persistence:
+    worker:
+      existingClaim: frappe-apps-sites
+  dbHost: frappe-apps-mariadb
+  ingress:
+    enabled: true
+    className: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+    hosts:
+      - host: apps.206-51-227-68.sslip.io
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: frappe-apps-tls
+        hosts: [apps.206-51-227-68.sslip.io]
+  valkey-queue:
+    dataStorage:
+      className: longhorn
+  nginx:
+    nodeSelector: {kubernetes.io/hostname: cp1}
+  socketio:
+    nodeSelector: {kubernetes.io/hostname: cp1}
+  worker:
+    gunicorn:
+      nodeSelector: {kubernetes.io/hostname: cp1}
+    scheduler:
+      nodeSelector: {kubernetes.io/hostname: cp1}
+    default:
+      nodeSelector: {kubernetes.io/hostname: cp1}
+    short:
+      nodeSelector: {kubernetes.io/hostname: cp1}
+    long:
+      nodeSelector: {kubernetes.io/hostname: cp1}
