@@ -506,13 +506,18 @@ def check_imports(app_dir: Path, name: str, local: set[str]) -> None:
             imports = collect_imports(py.read_text(errors="ignore"))
         except SyntaxError as e:
             raise BuildError(f"{name}: {py.relative_to(app_dir)} line {e.lineno}: syntax error") from None
+        # Test files may import dev-only packages (not installed in production): warn only.
+        is_test = "tests" in py.parts or py.name.startswith("test_") or py.name.endswith("_test.py")
         for mod, line, module_level in imports:
             if mod in skip or importlib.util.find_spec(mod) is not None:
                 continue
+            # A script-style import of a module next to the file (its folder on sys.path).
+            if (py.parent / f"{mod}.py").is_file() or (py.parent / mod / "__init__.py").is_file():
+                continue
             where = f"{py.relative_to(app_dir)}:{line}"
-            (missing if module_level else nested).setdefault(mod, []).append(where)
+            (missing if module_level and not is_test else nested).setdefault(mod, []).append(where)
     for mod, places in nested.items():
-        log(f"{name}: WARNING imports '{mod}' inside a function ({places[0]}"
+        log(f"{name}: WARNING imports '{mod}' in a function or a test ({places[0]}"
             f"{' +%d more' % (len(places) - 1) if len(places) > 1 else ''}), and it is not installed")
     if missing:
         lines = [f"'{m}' (first at {p[0]}{', +%d more' % (len(p) - 1) if len(p) > 1 else ''})"

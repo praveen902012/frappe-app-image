@@ -672,7 +672,19 @@ class ImportCheckTest(TempDirCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             bench_apps.check_imports(d, "acme_app", {"frappe", "acme_app"})
-        self.assertIn("WARNING imports 'surely_not_installed_xyz' inside a function", buf.getvalue())
+        self.assertIn("WARNING imports 'surely_not_installed_xyz' in a function or a test", buf.getvalue())
+
+    def test_sibling_and_test_files(self):
+        d = self.make_app(src="import os\n")
+        t = d / "acme_app" / "tests"
+        t.mkdir()
+        (t / "_loader.py").write_text("")
+        (t / "test_x.py").write_text("import _loader\nimport pytest_only_xyz\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bench_apps.check_imports(d, "acme_app", {"frappe", "acme_app"})
+        self.assertNotIn("_loader", buf.getvalue())
+        self.assertIn("WARNING imports 'pytest_only_xyz'", buf.getvalue())
 
     def test_other_bench_app_and_optional_ok(self):
         d = self.make_app(src="import other_app.api\nimport frappe\ntry:\n    import nope_xyz\nexcept Exception:\n    pass\n")
