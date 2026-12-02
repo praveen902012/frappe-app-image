@@ -304,7 +304,8 @@ class BuildArgsTest(TempDirCase):
     def test_values_are_single_line(self):
         out = self.build_args([FRAPPE, app("acme_a"), app("acme_b", SHA_B)])
         self.assertEqual(set(out), {"FRAPPE_URL", "FRAPPE_BRANCH", "FRAPPE_COMMIT", "CUSTOM_APPS",
-                                    "APPS_LOCK", "APP_NAMES", "PIN7", "HAS_PRIVATE"})
+                                    "APPS_LOCK", "APP_NAMES", "PIN7", "HAS_PRIVATE",
+                                    "APT_PACKAGES", "APT_BUILD_PACKAGES"})
 
     def test_invalid_apps_json_is_rejected(self):
         self.assertBuildError(self.build_args, [FRAPPE, app("erpnext")], contains="ERPNext")
@@ -537,13 +538,158 @@ class TokenIsolationTest(TempDirCase):
         self.assertEqual([c for c, _ in fake.non_git()], [], "nothing but git ran")
 
 
+# --------------------------------------------------------------------------- extra packages
+
+
+class AptKeysTest(TempDirCase):
+    def errors(self, entry, where="x"):
+        return bench_apps.validate_entry(entry, where)
+
+    def test_good(self):
+        self.assertEqual(self.errors(app("a_app", apt=["libmagic1", "poppler-utils", "libstdc++6"],
+                                         apt_build=["libmagic-dev"])), [])
+
+    def test_bad(self):
+        cases = {"not a list": "libmagic1", "version": ["libmagic1=5"], "option": ["-oFoo"],
+                 "upper": ["LibMagic"], "space": ["a b"], "dup": ["aa", "aa"],
+                 "too many": [f"p{i:02d}" for i in range(41)], "non-str": [1]}
+        for what, value in cases.items():
+            with self.subTest(what):
+                self.assertTrue(self.errors(app("a_app", apt=value)), what)
+
+    def test_not_on_frappe(self):
+        p = self.tmp / "apps.json"
+        p.write_text(json.dumps([{**FRAPPE, "apt": ["x1"]}, app("a_app")]))
+        self.assertBuildError(bench_apps.load_lock, p, contains="frappe's system packages")
+
+    def test_build_args_union_sorted(self):
+        p = self.tmp / "apps.json"
+        p.write_text(json.dumps([FRAPPE, app("a_app", apt=["zz1", "aa1"], apt_build=["dev1"]),
+                                 app("b_app", SHA_B, apt=["aa1", "mm1"])]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bench_apps.cmd_build_args(str(p))
+        out = dict(line.split("=", 1) for line in buf.getvalue().splitlines())
+        self.assertEqual(out["APT_PACKAGES"], "aa1 mm1 zz1")
+        self.assertEqual(out["APT_BUILD_PACKAGES"], "dev1")
+
+    def test_env_packages(self):
+        with mock.patch.dict(os.environ, {"APT_PACKAGES": "b1 a1 b1"}):
+            self.assertEqual(bench_apps.env_packages("APT_PACKAGES"), ["a1", "b1"])
+        with mock.patch.dict(os.environ, {"APT_PACKAGES": "a1 -y"}):
+            self.assertBuildError(bench_apps.env_packages, "APT_PACKAGES", contains="not a Debian package")
+
+    def test_snapshot_sources(self):
+        with mock.patch.object(bench_apps.Path, "read_text", return_value='ID=debian\nVERSION_CODENAME=bookworm\n'):
+            text = bench_apps.snapshot_sources("20261202T000000Z")
+        self.assertIn("http://snapshot.debian.org/archive/debian/20261202T000000Z", text)
+        self.assertIn("http://snapshot.debian.org/archive/debian-security/20261202T000000Z", text)
+        self.assertIn("Suites: bookworm bookworm-updates", text)
+        self.assertIn("Suites: bookworm-security", text)
+        self.assertIn("Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg", text)
+        self.assertTrue(bench_apps.SNAPSHOT_RE.fullmatch("20261202T000000Z"))
+        self.assertFalse(bench_apps.SNAPSHOT_RE.fullmatch("20261202T000000Z\n"))
+
+    def test_remove_paths(self):
+        sp, b = self.tmp / "site", self.tmp / "bin"
+        (sp / "pip").mkdir(parents=True)
+        (sp / "pip-26.3.dist-info").mkdir()
+        (sp / "pipx").mkdir()
+        b.mkdir()
+        for n in ("pip", "pip3", "pip3.14", "python3"):
+            (b / n).write_text("")
+        gone = bench_apps.remove_paths(bench_apps.pip_paths(sp, b))
+        self.assertEqual(len(gone), 5)
+        self.assertTrue((sp / "pipx").exists() and (b / "python3").exists())
+
+
+class LegacyRequirementsTest(TempDirCase):
+    def test_lines(self):
+        (self.tmp / "requirements.txt").write_text("# c\ndnspython\n\nrequests>=2  # why\n")
+        self.assertEqual(bench_apps.legacy_requirements(self.tmp), ["dnspython", "requests>=2"])
+
+    def test_options_refused(self):
+        for line in ("-r other.txt", "--extra-index-url https://x", "-e git+https://x"):
+            with self.subTest(line):
+                (self.tmp / "requirements.txt").write_text(line + "\n")
+                self.assertBuildError(bench_apps.legacy_requirements, self.tmp, contains="options are not supported")
+
+    def test_missing_file(self):
+        self.assertEqual(bench_apps.legacy_requirements(self.tmp), [])
+
+    def test_report_warns_about_requirements_only(self):
+        (self.tmp / "requirements.txt").write_text("dnspython\nfrappe\n")
+        (self.tmp / "pyproject.toml").write_text('[project]\nname="x"\ndependencies=["frappe"]\n')
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bench_apps.report_extra_packages(self.tmp, {"name": "x", "apt": ["libmagic1"]})
+        self.assertIn("requirements.txt lists dnspython", buf.getvalue())
+        self.assertIn("Debian packages (runtime): libmagic1", buf.getvalue())
+
+
+class ImportCheckTest(TempDirCase):
+    SRC = textwrap.dedent("""
+        import os, json
+        import dns.resolver
+        from frappe import _
+        from . import utils
+        from .x import y
+        try:
+            import magic
+        except ImportError:
+            magic = None
+        from typing import TYPE_CHECKING
+        if TYPE_CHECKING:
+            import boto3
+        class K:
+            import yaml
+        def f():
+            import pandas
+            return lambda: __import__("x")
+    """)
+
+    def test_collect(self):
+        got = {(m, lvl) for m, _, lvl in bench_apps.collect_imports(self.SRC)}
+        self.assertEqual(got, {("os", True), ("json", True), ("dns", True), ("frappe", True),
+                               ("typing", True), ("yaml", True), ("pandas", False)})
+
+    def make_app(self, name="acme_app", src=SRC):
+        d = self.tmp / name
+        (d / name / "doctype").mkdir(parents=True)
+        (d / name / "__init__.py").write_text("")
+        (d / name / "doctype" / "thing.py").write_text(src)
+        return d
+
+    def test_missing_module_level_fails(self):
+        d = self.make_app(src="import os\nimport surely_not_installed_xyz.sub\nfrom acme_app import x\n")
+        msg = self.assertBuildError(bench_apps.check_imports, d, "acme_app", {"frappe", "acme_app"},
+                                    contains="surely_not_installed_xyz")
+        self.assertIn("acme_app/doctype/thing.py:2", msg)
+        self.assertIn("pyproject.toml", msg)
+
+    def test_nested_missing_only_warns(self):
+        d = self.make_app(src="def f():\n    import surely_not_installed_xyz\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bench_apps.check_imports(d, "acme_app", {"frappe", "acme_app"})
+        self.assertIn("WARNING imports 'surely_not_installed_xyz' inside a function", buf.getvalue())
+
+    def test_other_bench_app_and_optional_ok(self):
+        d = self.make_app(src="import other_app.api\nimport frappe\ntry:\n    import nope_xyz\nexcept Exception:\n    pass\n")
+        bench_apps.check_imports(d, "acme_app", {"frappe", "acme_app", "other_app"})
+
+    def test_syntax_error_reported(self):
+        d = self.make_app(src="def (:\n")
+        self.assertBuildError(bench_apps.check_imports, d, "acme_app", {"frappe"}, contains="syntax error")
+
+
 # --------------------------------------------------------------------------- scripts/build-args.sh
 
 
 class BuildArgsShellTest(TempDirCase):
     GOOD = {"FRAPPE_URL": "https://github.com/frappe/frappe", "FRAPPE_BRANCH": "v16.35.0", "FRAPPE_COMMIT": SHA_F,
             "CUSTOM_APPS": '[{"a":"b c"}]', "APPS_LOCK": "[]", "APP_NAMES": "frappe x_app", "PIN7": "core",
-            "HAS_PRIVATE": "0"}
+            "HAS_PRIVATE": "0", "APT_PACKAGES": "libmagic1 poppler-utils", "APT_BUILD_PACKAGES": ""}
 
     def load(self, text: str) -> subprocess.CompletedProcess:
         script = ('set -euo pipefail; source "$1"; load_build_args <<<"$2"; '
@@ -587,6 +733,10 @@ class BuildArgsShellTest(TempDirCase):
             "bad pin7": self.lines({**self.GOOD, "PIN7": "x;y"}),
             "bad has_private": self.lines({**self.GOOD, "HAS_PRIVATE": "yes"}),
             "bad branch": self.lines({**self.GOOD, "FRAPPE_BRANCH": "v1 x"}),
+            "apt option": self.lines({**self.GOOD, "APT_PACKAGES": "-o APT::x=1"}),
+            "apt version": self.lines({**self.GOOD, "APT_PACKAGES": "libmagic1=1:5.44"}),
+            "apt shell": self.lines({**self.GOOD, "APT_BUILD_PACKAGES": "a;id"}),
+            "apt double space": self.lines({**self.GOOD, "APT_PACKAGES": "aa  bb"}),
         }
         for what, text in cases.items():
             with self.subTest(what):

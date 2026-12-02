@@ -53,7 +53,34 @@ Rules (`python3 image/bench_apps.py validate apps.json`):
   **no credentials** (tokens are supplied separately), no port, query, fragment, whitespace or
   control characters. The `frappe` entry must be `https://github.com/frappe/frappe(.git)`;
 - `private` (optional) is `true`/`false`; `true` makes the build fail early if no token is configured;
+- `apt` / `apt_build` (optional, custom apps only): lists of Debian package names (see below);
 - no other keys. Error messages never echo a URL or branch value.
+
+### Extra packages a custom app needs
+
+| Kind | Where to declare it | What the build does |
+|---|---|---|
+| Python | the app's `pyproject.toml` `[project].dependencies` | bench installs them with the app |
+| Python, old style | the app's `requirements.txt` | installed too (bench alone would skip it), with every package Frappe installed held at its version (`uv pip install -c <frozen env>`); option lines (`-r`, `-e`, `--index-url`) are refused. The precheck warns, so move them to `pyproject.toml` |
+| Debian, at runtime | `apt` on the app's apps.json entry (Deployer: App Source → *Debian Packages (runtime)*) | installed in the runtime image, e.g. `libmagic1` for python-magic |
+| Debian, to compile | `apt_build` (Deployer: *Debian Packages (build only)*) | installed in the build stage only, e.g. `libxml2-dev`; not shipped |
+| Node | the app's `package.json` | `bench build` runs yarn; only the runtime closure of `node_modules` is kept |
+
+After the apps are installed the build checks that **every module they import is
+installed**. A missing module-level import fails the build with the file and line (for example
+`'dns' … student_profile.py:5` → add `dnspython`); a missing import inside a function is
+reported as a warning; imports under `try/except ImportError` or `if TYPE_CHECKING` are
+treated as optional. Debian package names are validated (`[a-z0-9][a-z0-9+.-]+`, no versions
+or options, at most 40 per list).
+
+### Debian security updates
+
+The runtime stage installs Debian updates from **snapshot.debian.org at `DEBIAN_SNAPSHOT`**
+(`Containerfile`; the image label `io.frappe.debian.snapshot` records it), together with the
+apps' `apt` packages, then removes installers the running image never uses: npm and corepack,
+uv, and pip (pip also vendors an old setuptools that scanners flag). The bench CLI, node, yarn
+and setuptools stay. Every build with the same timestamp gets the same package versions; bump
+`DEBIAN_SNAPSHOT` (e.g. monthly) to take newer fixes. Only that layer is rebuilt.
 
 ### ERPNext is kept out at three levels
 
@@ -290,6 +317,7 @@ runtime (socketio's dependencies and `/assets/<app>/node_modules/...` files).
 ## Layer order
 
 1. `frappe/base:v16.35.0` (pinned by digest) — OS, Python, Node, nginx, wkhtmltopdf;
+   then the OS layer: Debian updates from `DEBIAN_SNAPSHOT` plus the apps' `apt` packages;
 2. the Frappe bench (`core-runtime`) — env, frappe app, built assets; changes only on a Frappe bump;
 3. the custom apps delta — just the apps plus the files they added to `env/`, `assets/`, `sites/`;
    the only layer that changes on a custom-app bump;

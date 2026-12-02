@@ -100,6 +100,8 @@ docker buildx build \
   --build-arg "CUSTOM_APPS=$CUSTOM_APPS" \
   --build-arg "APPS_LOCK=$APPS_LOCK" \
   --build-arg "APP_NAMES=$APP_NAMES" \
+  --build-arg "APT_PACKAGES=$APT_PACKAGES" \
+  --build-arg "APT_BUILD_PACKAGES=$APT_BUILD_PACKAGES" \
   --build-arg "IMAGE_SOURCE=${IMAGE_SOURCE:-}" \
   --build-arg "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" \
   "${secret_flags[@]}" \

@@ -3,7 +3,8 @@
 # stdin and sets exactly the allow-listed variables below; never `declare`/`eval` of input.
 # Rejects unknown, duplicate or missing keys, malformed lines and values with control
 # characters (a value with a newline shows up as an extra, malformed or unknown line).
-BUILD_ARG_KEYS=(FRAPPE_URL FRAPPE_BRANCH FRAPPE_COMMIT CUSTOM_APPS APPS_LOCK APP_NAMES PIN7 HAS_PRIVATE)
+BUILD_ARG_KEYS=(FRAPPE_URL FRAPPE_BRANCH FRAPPE_COMMIT CUSTOM_APPS APPS_LOCK APP_NAMES PIN7 HAS_PRIVATE
+                APT_PACKAGES APT_BUILD_PACKAGES)
 
 load_build_args() {
   local line key value n=0 seen=" "
@@ -35,4 +36,7 @@ load_build_args() {
   [[ "$PIN7" =~ ^([0-9a-f]{7}|core)$ ]] || { echo "build-args: bad PIN7" >&2; return 1; }
   [[ "$HAS_PRIVATE" =~ ^[01]$ ]] || { echo "build-args: bad HAS_PRIVATE" >&2; return 1; }
   [[ "$FRAPPE_BRANCH" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] || { echo "build-args: bad FRAPPE_BRANCH" >&2; return 1; }
+  local apt_re='^([a-z0-9][a-z0-9+.-]{1,62}( [a-z0-9][a-z0-9+.-]{1,62})*)?$'
+  [[ "$APT_PACKAGES" =~ $apt_re ]] || { echo "build-args: bad APT_PACKAGES" >&2; return 1; }
+  [[ "$APT_BUILD_PACKAGES" =~ $apt_re ]] || { echo "build-args: bad APT_BUILD_PACKAGES" >&2; return 1; }
 }

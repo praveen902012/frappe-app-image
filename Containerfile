@@ -10,6 +10,10 @@ ARG BUILD_IMAGE=docker.io/frappe/build:v16.35.0@sha256:1287daac854c11a0f422809e9
 ARG BASE_IMAGE=docker.io/frappe/base:v16.35.0@sha256:e22739dbdcf1d2267711e369bc65cdd5f8ca15e4f474fe883cc9f1905cb4b023
 ARG FRAPPE_DOCKER_REPO=https://github.com/frappe/frappe_docker.git
 ARG FRAPPE_DOCKER_COMMIT=51a27404fa88cfa7e1bd50403c3267961daf9aee
+# Debian packages (security updates and the apps' extra packages) come from
+# snapshot.debian.org at this time, so a rebuild gets the same versions. Bump it to take
+# newer security fixes; it changes only the runtime OS layer.
+ARG DEBIAN_SNAPSHOT=20261202T000000Z
 
 # --------------------------------------------------------------------------- upstream entrypoints
 FROM scratch AS upstream-scripts
@@ -44,6 +48,14 @@ RUN --mount=type=bind,source=image/bench_apps.py,target=/opt/build/bench_apps.py
 FROM core AS custom
 ARG CUSTOM_APPS="[]"
 ARG APPS_LOCK=""
+# 0. Debian packages the custom apps need only to build (apps.json "apt_build"), as root.
+#    Nothing outside the bench reaches the runtime image, so they are not shipped.
+ARG DEBIAN_SNAPSHOT
+ARG APT_BUILD_PACKAGES=""
+USER root
+RUN --mount=type=bind,source=image/bench_apps.py,target=/opt/build/bench_apps.py \
+    python3 -I -S /opt/build/bench_apps.py os-build
+USER frappe
 # 1. git only: the token secret is mounted in this RUN alone, which runs nothing but this
 #    stdlib script (-I -S: no site-packages) and git. Checks out each app at its pinned commit.
 RUN --mount=type=bind,source=image/bench_apps.py,target=/opt/build/bench_apps.py \
@@ -66,6 +78,16 @@ LABEL org.opencontainers.image.title="frappe-apps" \
       org.opencontainers.image.source="${IMAGE_SOURCE}" \
       io.frappe.apps="${APP_NAMES}" \
       io.frappe.frappe.commit="${FRAPPE_COMMIT}"
+
+# OS layer: Debian security updates and the custom apps' runtime Debian packages (apps.json
+# "apt") from the dated snapshot; then npm/corepack, uv and pip are removed (the running
+# image never installs anything). Depends only on these args, so app changes reuse it.
+ARG DEBIAN_SNAPSHOT
+ARG APT_PACKAGES=""
+LABEL io.frappe.debian.snapshot="${DEBIAN_SNAPSHOT}"
+USER root
+RUN --mount=type=bind,source=image/bench_apps.py,target=/opt/build/bench_apps.py \
+    python3 -I -S /opt/build/bench_apps.py os-runtime
 
 # Layer order: frappe (stable) first, custom apps (changes often) last.
 COPY --link --from=core-runtime --chown=1000:1000 /home/frappe/frappe-bench /home/frappe/frappe-bench

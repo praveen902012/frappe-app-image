@@ -5,6 +5,17 @@ Runs in two places:
   * on the host / CI runner, before the build:   validate, precheck, build-args
   * inside the image build (frappe/build image): core, finalize-core, fetch-custom, custom
     (fetch-custom runs only git, with the token; custom runs bench, without it)
+  * as root in the build, for Debian packages from a dated snapshot: os-build (custom
+    stage, apps' build-only packages), os-runtime (runtime stage: security updates, apps'
+    runtime packages, then removes npm/corepack, uv and pip)
+
+Extra packages a custom app needs:
+  * Python: the app's pyproject.toml [project].dependencies (bench installs them). An
+    old-style requirements.txt is installed too, with every package Frappe installed held
+    at its version. After install, every module the apps import must be importable.
+  * Debian: apps.json "apt" (runtime) and "apt_build" (build only) lists per app.
+  * Node: the app's package.json; bench build runs yarn, and only the runtime closure of
+    node_modules is kept.
 
 Only the Python standard library is used, so it runs on any Python >= 3.11.
 Secrets: a GitHub token is read from a file (BuildKit secret or GIT_TOKEN_FILE)
@@ -47,6 +58,12 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)+(\.git)?$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 FRAPPE_URLS = {"https://github.com/frappe/frappe", "https://github.com/frappe/frappe.git"}
+# Debian package names (policy: lowercase, digits, + - .; at least 2 chars). No versions,
+# no options: versions come from the dated snapshot (DEBIAN_SNAPSHOT).
+APT_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}$")
+APT_KEYS = ("apt", "apt_build")
+APT_MAX = 40
+SNAPSHOT_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 # Never passed to anything but our own git: they can carry the token (extraheader).
 SECRET_ENV_RE = re.compile(r"^(GIT_TOKEN.*|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+"
                            r"|GIT_CONFIG_PARAMETERS|GH_TOKEN|GITHUB_TOKEN)$")
@@ -165,7 +182,22 @@ def validate_entry(app, where: str) -> list[str]:
     repo = url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1].lower()
     if name in FORBIDDEN_APPS or repo in FORBIDDEN_APPS:
         errors.append(f"{where}: ERPNext is not allowed in this image")
-    extra = set(app) - {"name", "url", "branch", "commit", "private"}
+    for key in APT_KEYS:
+        if key not in app:
+            continue
+        pkgs = app[key]
+        if not isinstance(pkgs, list) or not all(isinstance(p, str) for p in pkgs):
+            errors.append(f"{where}: {key} must be a list of Debian package names")
+            continue
+        bad = [i for i, p in enumerate(pkgs) if not APT_RE.fullmatch(p)]
+        if bad:
+            errors.append(f"{where}: {key}[{bad[0]}] is not a Debian package name "
+                          "([a-z0-9][a-z0-9+.-]+, no version or options)")
+        if len(pkgs) > APT_MAX:
+            errors.append(f"{where}: {key} lists more than {APT_MAX} packages")
+        if len(set(pkgs)) != len(pkgs):
+            errors.append(f"{where}: {key} has duplicates")
+    extra = set(app) - {"name", "url", "branch", "commit", "private", *APT_KEYS}
     if extra:
         errors.append(f"{where}: unknown keys {sorted(extra)}")
     return errors
@@ -183,6 +215,9 @@ def validate_apps(apps) -> list[dict]:
             errors.append(f"{where}: duplicate app '{name}'")
         seen.add(name)
     if isinstance(apps[0], dict):
+        if any(k in apps[0] for k in APT_KEYS):
+            errors.append("apps.json[0]: frappe's system packages come from the base image; "
+                          "put apt/apt_build on the custom app that needs them")
         if apps[0].get("name") != "frappe":
             errors.append("the first entry must be frappe")
         elif apps[0].get("url") not in FRAPPE_URLS:
@@ -328,6 +363,166 @@ def spec_allows(spec: str, version: str):
     except ModuleNotFoundError:
         return None
     return SpecifierSet(spec).contains(Version(version), prereleases=True)
+
+
+# --------------------------------------------------------------------------- extra packages
+
+
+def legacy_requirements(app_dir: Path) -> list[str]:
+    """Requirement lines of the app's old-style requirements.txt (bench reads only
+    pyproject.toml). Option lines (-r, -e, --index-url, ...) are refused: they could pull
+    from other indexes or files; such needs belong in pyproject.toml."""
+    f = app_dir / "requirements.txt"
+    if not f.is_file():
+        return []
+    reqs = []
+    for n, raw in enumerate(f.read_text().splitlines(), 1):
+        line = raw.split(" #", 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            raise BuildError(f"{app_dir.name}/requirements.txt line {n}: options are not supported; "
+                             "declare the dependency in pyproject.toml [project].dependencies")
+        reqs.append(line)
+    return reqs
+
+
+def pyproject_dependency_names(app_dir: Path) -> set[str]:
+    f = app_dir / "pyproject.toml"
+    if not (f.is_file() and tomllib):
+        return set()
+    deps = tomllib.loads(f.read_text()).get("project", {}).get("dependencies", []) or []
+    return {_req_name(d) for d in deps}
+
+
+def report_extra_packages(app_dir: Path, pin: dict) -> None:
+    """Log what the build will add for this app beyond its pyproject dependencies."""
+    name = pin["name"]
+    only_legacy = sorted({_req_name(r) for r in legacy_requirements(app_dir)}
+                         - pyproject_dependency_names(app_dir))
+    if only_legacy:
+        log(f"{name}: WARNING requirements.txt lists {', '.join(only_legacy)}, which pyproject.toml "
+            "does not; the build installs them, but bench alone would not. Move them to "
+            "[project].dependencies")
+    for key, what in (("apt", "Debian packages (runtime)"), ("apt_build", "Debian packages (build only)")):
+        if pin.get(key):
+            log(f"{name}: {what}: {' '.join(pin[key])}")
+
+
+def frozen_constraints(path: Path) -> Path:
+    """Constraints pinning every package already in the bench env (Frappe's resolved set), so
+    an app's requirements.txt can add packages but never change one Frappe installed."""
+    out = run(["uv", "pip", "freeze", "--python", str(BENCH / "env/bin/python")], cwd=BENCH, capture=True)
+    lines = [l for l in out.splitlines() if l and not l.startswith(("-e", "#")) and " @ " not in l]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def install_legacy_requirements(app_dir: Path, name: str, constraints: Path, apps: set[str]) -> None:
+    # Bench apps (frappe, other custom apps) are installed from their checkouts, never PyPI.
+    reqs = [r for r in legacy_requirements(app_dir) if _req_name(r) not in {a.replace("_", "-") for a in apps}]
+    if not reqs:
+        return
+    if not constraints.is_file():
+        # Taken before the first requirements.txt install: Frappe's set plus what earlier
+        # apps' pyproject dependencies added.
+        frozen_constraints(constraints)
+    req_file = constraints.parent / f"{name}-requirements.txt"
+    req_file.write_text("\n".join(reqs) + "\n")
+    log(f"{name}: installing requirements.txt ({len(reqs)} line(s)) with Frappe's packages held")
+    try:
+        run(["uv", "pip", "install", "--python", str(BENCH / "env/bin/python"),
+             "-r", str(req_file), "-c", str(constraints)], cwd=BENCH)
+    except BuildError:
+        raise BuildError(f"{name}: requirements.txt cannot be installed without changing a package "
+                         "Frappe pins (or a package does not exist); see the resolver output above") from None
+
+
+def _guarded_by_import_error(handlers: list[ast.ExceptHandler]) -> bool:
+    names = set()
+    for h in handlers:
+        if h.type is None:
+            return True
+        for t in (h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]):
+            if isinstance(t, ast.Name):
+                names.add(t.id)
+            elif isinstance(t, ast.Attribute):
+                names.add(t.attr)
+    return bool(names & {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+
+
+def collect_imports(source: str) -> list[tuple[str, int, bool]]:
+    """(top-level module, line, module_level) for each absolute import that is not optional:
+    not inside try/except ImportError and not under `if TYPE_CHECKING`."""
+    tree = ast.parse(source)
+    found: list[tuple[str, int, bool]] = []
+
+    def visit(node: ast.AST, in_func: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Try) and _guarded_by_import_error(child.handlers):
+                for part in (child.orelse, child.finalbody):
+                    for stmt in part:
+                        visit_stmt(stmt, in_func)
+                for h in child.handlers:
+                    visit(h, in_func)
+                continue
+            if isinstance(child, ast.If):
+                test = ast.unparse(child.test)
+                if "TYPE_CHECKING" in test:
+                    for stmt in child.orelse:
+                        visit_stmt(stmt, in_func)
+                    continue
+            visit_stmt(child, in_func)
+
+    def visit_stmt(node: ast.AST, in_func: bool) -> None:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                found.append((a.name.split(".")[0], node.lineno, not in_func))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                found.append((node.module.split(".")[0], node.lineno, not in_func))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            visit(node, True)
+        else:
+            visit(node, in_func)
+
+    visit(tree, False)
+    return found
+
+
+def check_imports(app_dir: Path, name: str, local: set[str]) -> None:
+    """Every module the app imports must be installed in the bench env. Runs on the env's
+    Python, after the app and its dependencies are installed. find_spec on a top-level name
+    locates it without importing (running) it."""
+    import importlib.util
+    skip = set(sys.stdlib_module_names) | local | {"__future__"}
+    skip |= {p.name for p in app_dir.iterdir() if (p / "__init__.py").is_file()}
+    missing: dict[str, list[str]] = {}
+    nested: dict[str, list[str]] = {}
+    for py in sorted((app_dir / name).rglob("*.py")):
+        if "node_modules" in py.parts:
+            continue
+        try:
+            imports = collect_imports(py.read_text(errors="ignore"))
+        except SyntaxError as e:
+            raise BuildError(f"{name}: {py.relative_to(app_dir)} line {e.lineno}: syntax error") from None
+        for mod, line, module_level in imports:
+            if mod in skip or importlib.util.find_spec(mod) is not None:
+                continue
+            where = f"{py.relative_to(app_dir)}:{line}"
+            (missing if module_level else nested).setdefault(mod, []).append(where)
+    for mod, places in nested.items():
+        log(f"{name}: WARNING imports '{mod}' inside a function ({places[0]}"
+            f"{' +%d more' % (len(places) - 1) if len(places) > 1 else ''}), and it is not installed")
+    if missing:
+        lines = [f"'{m}' (first at {p[0]}{', +%d more' % (len(p) - 1) if len(p) > 1 else ''})"
+                 for m, p in sorted(missing.items())]
+        raise BuildError(
+            f"{name} imports modules that are not installed:\n  - " + "\n  - ".join(lines) +
+            "\nAdd the package that provides each one to the app's pyproject.toml "
+            "[project].dependencies (e.g. 'dns' comes from dnspython). If it needs a system "
+            "library, list that Debian package under 'apt' for this app.")
+    log(f"{name}: imports OK")
 
 
 # --------------------------------------------------------------------------- git
@@ -588,15 +783,133 @@ def cmd_core() -> None:
     log(f"core done: frappe {bench_frappe_version()} at {pin['commit']}")
 
 
+def remove_paths(paths) -> list[str]:
+    gone = []
+    for p in paths:
+        p = Path(p)
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            shutil.rmtree(p)
+        else:
+            continue
+        gone.append(str(p))
+    return gone
+
+
+def pip_paths(site_packages: Path, bin_dir: Path) -> list[Path]:
+    return [site_packages / "pip", *site_packages.glob("pip-*.dist-info"), *bin_dir.glob("pip"),
+            *bin_dir.glob("pip3"), *bin_dir.glob("pip3.*")]
+
+
 def cmd_finalize_core() -> None:
-    """Runtime copy of the core bench: prune node_modules, bake assets outside sites/."""
+    """Runtime copy of the core bench: prune node_modules, bake assets outside sites/,
+    drop pip from the bench env (installers are build-time only; pip also vendors an old
+    setuptools that scanners flag)."""
     extra = {p.strip() for p in os.environ.get("FRAPPE_NODE_MODULES_KEEP", "").split(",") if p.strip()}
     prune_node_modules("frappe", extra)
+    for sp in (BENCH / "env/lib").glob("python3*/site-packages"):
+        gone = remove_paths(pip_paths(sp, BENCH / "env/bin"))
+        log(f"bench env: removed {len(gone)} pip path(s)")
     assets = BENCH / "sites/assets"
     shutil.copytree(assets, BENCH / "assets", symlinks=True)
     shutil.rmtree(assets)
     for cache in BENCH.parent.glob(".cache"):
         shutil.rmtree(cache, ignore_errors=True)
+
+
+# ----------------------------------------------------------------- Debian packages (root)
+
+DEBIAN_SOURCES = Path("/etc/apt/sources.list.d/debian.sources")
+NODE_VERSIONS = Path("/home/frappe/.nvm/versions/node")
+
+
+def env_packages(var: str) -> list[str]:
+    pkgs = os.environ.get(var, "").split()
+    bad = [p for p in pkgs if not APT_RE.fullmatch(p)]
+    if bad:
+        raise BuildError(f"{var}: not a Debian package name: {bad[0]!r}")
+    return sorted(set(pkgs))
+
+
+def snapshot_sources(ts: str) -> str:
+    """deb822 sources for snapshot.debian.org at `ts`: every build with the same timestamp
+    gets the same package versions. Signatures are still checked with Debian's keyring."""
+    osr = dict(l.split("=", 1) for l in Path("/etc/os-release").read_text().splitlines() if "=" in l)
+    code = osr.get("VERSION_CODENAME", "").strip('"')
+    if not re.fullmatch(r"[a-z]+", code):
+        raise BuildError("cannot read the Debian codename from /etc/os-release")
+    common = ("Components: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n"
+              "Check-Valid-Until: no\n")
+    return (f"Types: deb\nURIs: http://snapshot.debian.org/archive/debian/{ts}\n"
+            f"Suites: {code} {code}-updates\n{common}\n"
+            f"Types: deb\nURIs: http://snapshot.debian.org/archive/debian-security/{ts}\n"
+            f"Suites: {code}-security\n{common}")
+
+
+def apt(*args: str) -> None:
+    env = tool_env()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    run(["apt-get", "-o", "Acquire::Retries=5", "-o", "Acquire::http::Timeout=60",
+         "-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef", *args], env=env)
+
+
+def with_snapshot(fn) -> None:
+    ts = os.environ.get("DEBIAN_SNAPSHOT", "")
+    if not SNAPSHOT_RE.fullmatch(ts):
+        raise BuildError("DEBIAN_SNAPSHOT must look like 20261202T000000Z")
+    original = DEBIAN_SOURCES.read_bytes() if DEBIAN_SOURCES.is_file() else None
+    DEBIAN_SOURCES.parent.mkdir(parents=True, exist_ok=True)
+    DEBIAN_SOURCES.write_text(snapshot_sources(ts))
+    try:
+        apt("update")
+        fn()
+    finally:
+        if original is None:
+            DEBIAN_SOURCES.unlink(missing_ok=True)
+        else:
+            DEBIAN_SOURCES.write_bytes(original)
+        apt("clean")
+        remove_paths([*Path("/var/lib/apt/lists").glob("*"), Path("/var/log/apt"),
+                      *Path("/var/log").glob("dpkg.log*"), *Path("/var/log").glob("alternatives.log*"),
+                      *Path("/var/cache/debconf").glob("*-old"), *Path("/var/lib/dpkg").glob("*-old")])
+        log(f"Debian packages from snapshot {ts}")
+
+
+def cmd_os_build() -> None:
+    """Custom stage, as root: Debian packages that custom apps need only to build (headers,
+    tools). They are not copied to the runtime image."""
+    pkgs = env_packages("APT_BUILD_PACKAGES")
+    if not pkgs:
+        log("no build-only Debian packages requested")
+        return
+    with_snapshot(lambda: apt("install", "-y", "--no-install-recommends", *pkgs))
+
+
+def cmd_os_runtime() -> None:
+    """Runtime stage, as root: Debian security updates and the custom apps' runtime Debian
+    packages, from a dated snapshot; then remove installers the running image never uses
+    (npm/corepack, uv, pip). The bench CLI and setuptools stay: bench uses them."""
+    pkgs = env_packages("APT_PACKAGES")
+
+    def work():
+        # --with-new-pkgs: an update that needs a new dependency (chromium does) is applied;
+        # nothing is ever removed.
+        apt("upgrade", "-y", "--with-new-pkgs")
+        if pkgs:
+            apt("install", "-y", "--no-install-recommends", *pkgs)
+
+    with_snapshot(work)
+    import sysconfig
+    site = Path(sysconfig.get_paths()["purelib"])
+    gone = remove_paths([*pip_paths(site, Path("/usr/local/bin")), site / "uv",
+                         *site.glob("uv-*.dist-info"), Path("/usr/local/bin/uv"), Path("/usr/local/bin/uvx")])
+    for node in NODE_VERSIONS.glob("v*"):
+        gone += remove_paths([node / "lib/node_modules/npm", node / "lib/node_modules/corepack",
+                              *(node / "bin" / b for b in ("npm", "npx", "corepack", "pnpm", "pnpx"))])
+    log(f"removed {len(gone)} installer path(s): npm, corepack, uv, pip")
+    if pkgs:
+        log(f"installed Debian packages: {' '.join(pkgs)}")
 
 
 def cmd_fetch_custom() -> None:
@@ -638,6 +951,8 @@ def cmd_custom() -> None:
     frappe_version = bench_frappe_version()
     tracked = [BENCH / "env", BENCH / "sites/assets", BENCH / "sites/apps.txt", BENCH / "sites/apps.json"]
     before = snapshot(tracked)
+    work = Path(tempfile.mkdtemp(prefix="bench-apps-"))
+    constraints = work / "frappe-constraints.txt"
     expected, known = ["frappe"], {"frappe"}
     for pin in apps:
         name, src = pin["name"], SRC / pin["name"]
@@ -652,8 +967,14 @@ def cmd_custom() -> None:
             raise BuildError(f"bench get-app {src} did not create apps/{name}; fix 'name' in apps.json")
         verify_head(app_dir, pin)
         inspect_app(app_dir, name, frappe_version, known)
+        report_extra_packages(app_dir, pin)
+        install_legacy_requirements(app_dir, name, constraints, known | {name})
         expected.append(name)
         known.add(name)
+    for name in expected[1:]:
+        # After every app is installed: an app may import a module another app provides.
+        check_imports(BENCH / "apps" / name, name, set(expected))
+    shutil.rmtree(work, ignore_errors=True)
     if apps:
         record_resolution(apps)
         run(["bench", "build", "--apps", ",".join(expected[1:])], cwd=BENCH)
@@ -709,6 +1030,7 @@ def cmd_precheck(path: str) -> None:
             d = Path(tmp) / pin["name"]
             fetch_at_commit(pin["url"], pin["commit"], d)
             inspect_app(d, pin["name"], version, known)
+            report_extra_packages(d, pin)
             known.add(pin["name"])
     log("precheck passed")
 
@@ -727,6 +1049,9 @@ def cmd_build_args(path: str) -> None:
         "APP_NAMES": " ".join(a["name"] for a in apps),
         "PIN7": pin7,
         "HAS_PRIVATE": "1" if any(a.get("private") for a in custom) else "0",
+        # Union over the custom apps, sorted: the runtime OS layer is rebuilt only when it changes.
+        "APT_PACKAGES": " ".join(sorted({p for a in custom for p in a.get("apt", [])})),
+        "APT_BUILD_PACKAGES": " ".join(sorted({p for a in custom for p in a.get("apt_build", [])})),
     }
     for k, v in out.items():
         if any(c in v for c in "\r\n\0"):
@@ -736,14 +1061,14 @@ def cmd_build_args(path: str) -> None:
 
 def main(argv: list[str]) -> None:
     cmds = {"core": cmd_core, "finalize-core": cmd_finalize_core, "fetch-custom": cmd_fetch_custom,
-            "custom": cmd_custom}
+            "custom": cmd_custom, "os-build": cmd_os_build, "os-runtime": cmd_os_runtime}
     host_cmds = {"validate": cmd_validate, "precheck": cmd_precheck, "build-args": cmd_build_args}
     if len(argv) >= 2 and argv[1] in cmds:
         cmds[argv[1]]()
     elif len(argv) == 3 and argv[1] in host_cmds:
         host_cmds[argv[1]](argv[2])
     else:
-        raise SystemExit(f"usage: {argv[0]} core|finalize-core|fetch-custom|custom | "
+        raise SystemExit(f"usage: {argv[0]} core|finalize-core|fetch-custom|custom|os-build|os-runtime | "
                          "validate|precheck|build-args APPS_JSON")
 
 
