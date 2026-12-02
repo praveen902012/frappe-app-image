@@ -20,7 +20,8 @@ site:
 storage:
   sites:
     name: frappe-apps-sites
-    storageClassName: longhorn
+    # local-path: every pod that mounts the sites volume is pinned to cp1 (RWO on one node).
+    storageClassName: local-path
     accessModes: [ReadWriteOnce]
 
 configure:
@@ -61,7 +62,7 @@ erpnext:
         hosts: [apps.206-51-227-68.sslip.io]
   valkey-queue:
     dataStorage:
-      className: longhorn
+      className: local-path
   nginx:
     nodeSelector: {kubernetes.io/hostname: cp1}
   socketio:
