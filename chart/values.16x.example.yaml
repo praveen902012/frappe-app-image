@@ -60,7 +60,12 @@ erpnext:
     tls:
       - secretName: frappe-apps-tls
         hosts: [apps.206-51-227-68.sslip.io]
+  # Valkey on the same node as the Frappe pods: site creation makes ~31,000 sequential cache
+  # calls, and a cp1 -> worker1 round trip measured 13 ms (0.27 ms on the same node).
+  valkey-cache:
+    nodeSelector: {kubernetes.io/hostname: cp1}
   valkey-queue:
+    nodeSelector: {kubernetes.io/hostname: cp1}
     dataStorage:
       className: local-path
   nginx:
