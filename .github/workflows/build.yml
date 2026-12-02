@@ -57,6 +57,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # The image build, its cache, the loaded image, the test containers and the Trivy DB
+      # need more than the runner's free disk (~14 GB). Remove toolchains this job never uses.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          df -h / | tail -1
+
       - name: Inputs (request id, apps.json override)
         id: inputs
         env:
@@ -174,6 +183,7 @@ jobs:
           echo "TESTED_REF=$IMAGE:$TAG" >> "$GITHUB_ENV"
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         if: always() && env.TESTED_REF != ''
+        continue-on-error: true  # report only: a scan problem must never block the push
         with:
           image-ref: ${{ env.TESTED_REF }}
           severity: HIGH,CRITICAL
@@ -183,6 +193,7 @@ jobs:
           output: build/trivy.txt
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         if: always() && env.TESTED_REF != ''
+        continue-on-error: true  # report only: a scan problem must never block the push
         with:
           image-ref: ${{ env.TESTED_REF }}
           format: cyclonedx
