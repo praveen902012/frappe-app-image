@@ -591,6 +591,17 @@ def bench_frappe_version() -> str:
     return frappe_version_from_source((BENCH / "apps/frappe/frappe/__init__.py").read_text())
 
 
+def order_apps_txt(expected: list[str]) -> None:
+    """bench get-app rewrites sites/apps.txt from the directory listing, which has no fixed
+    order. Put it in apps.json order. Only the order changes: if the names differ, the file is
+    left alone and assert_bench_apps reports it."""
+    path = BENCH / "sites/apps.txt"
+    current = [l.strip() for l in path.read_text().splitlines() if l.strip()]
+    if current != expected and sorted(current) == sorted(expected):
+        log(f"sites/apps.txt: reordered {current} -> {expected} (apps.json order)")
+        path.write_text("\n".join(expected) + "\n")
+
+
 def assert_bench_apps(expected: list[str]) -> None:
     on_disk = sorted(p.name for p in (BENCH / "apps").iterdir() if p.is_dir())
     apps_txt = [l.strip() for l in (BENCH / "sites/apps.txt").read_text().splitlines() if l.strip()]
@@ -958,6 +969,10 @@ def cmd_custom() -> None:
     before = snapshot(tracked)
     work = Path(tempfile.mkdtemp(prefix="bench-apps-"))
     constraints = work / "frappe-constraints.txt"
+    # Frappe's resolved packages, frozen before the first app. bench get-app installs each app's
+    # pyproject dependencies with these versions held (uv reads UV_CONSTRAINT), so an app with a
+    # loose dependency cannot upgrade a package Frappe pins.
+    held = work / "frappe-held.txt"
     expected, known = ["frappe"], {"frappe"}
     for pin in apps:
         name, src = pin["name"], SRC / pin["name"]
@@ -966,7 +981,15 @@ def cmd_custom() -> None:
         verify_head(src, pin)
         # Inspect before any of the app's code (build backend, yarn scripts) runs.
         inspect_app(src, name, frappe_version, known)
-        run(["bench", "get-app", "--branch", pin["branch"], "--skip-assets", str(src)], cwd=BENCH)
+        if not held.is_file():
+            frozen_constraints(held)
+        try:
+            run(["bench", "get-app", "--branch", pin["branch"], "--skip-assets", str(src)], cwd=BENCH,
+                env={**tool_env(), "UV_CONSTRAINT": str(held)})
+        except BuildError as e:
+            raise BuildError(f"{e}\n{name}: its dependencies are installed with Frappe's package versions "
+                             "held; if the resolver output above reports a conflict, align the app's "
+                             "pins with frappe's") from None
         app_dir = BENCH / "apps" / name
         if not app_dir.is_dir():
             raise BuildError(f"bench get-app {src} did not create apps/{name}; fix 'name' in apps.json")
@@ -980,6 +1003,7 @@ def cmd_custom() -> None:
         # After every app is installed: an app may import a module another app provides.
         check_imports(BENCH / "apps" / name, name, set(expected))
     shutil.rmtree(work, ignore_errors=True)
+    order_apps_txt(expected)
     if apps:
         record_resolution(apps)
         run(["bench", "build", "--apps", ",".join(expected[1:])], cwd=BENCH)
