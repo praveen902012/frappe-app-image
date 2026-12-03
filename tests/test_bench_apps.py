@@ -504,6 +504,14 @@ class TokenIsolationTest(TempDirCase):
         get_apps = [c for c, _ in fake.non_git() if c[:2] == ["bench", "get-app"]]
         self.assertEqual(get_apps, [["bench", "get-app", "--branch", "main", "--skip-assets", str(src / p["name"])]
                                     for p in pins])
+        # Frappe's packages are frozen once, before the first app, and held for every get-app.
+        freezes = [i for i, (c, _) in enumerate(fake.non_git()) if c[:3] == ["uv", "pip", "freeze"]]
+        first_get_app = [c for c, _ in fake.non_git()].index(get_apps[0])
+        self.assertEqual(len(freezes), 1)
+        self.assertLess(freezes[0], first_get_app)
+        held = {env.get("UV_CONSTRAINT") for c, env in fake.non_git() if c[:2] == ["bench", "get-app"]}
+        self.assertEqual(len(held), 1)
+        self.assertTrue(held.pop().endswith("frappe-held.txt"))
         self.assertTrue(fake.non_git())
         for cmd, env in fake.non_git():
             self.assertNoToken(env, " ".join(cmd[:2]))
