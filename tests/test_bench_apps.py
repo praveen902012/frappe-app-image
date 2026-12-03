@@ -784,5 +784,31 @@ class ReportPushedTest(unittest.TestCase):
         self.assertFalse(self.report.is_pushed(True, None))
 
 
+class OrderAppsTxtTest(TempDirCase):
+    """bench writes sites/apps.txt in directory order; the engine restores apps.json order."""
+
+    def bench(self, on_disk, apps_txt):
+        bench = self.tmp / "bench"
+        for n in on_disk:
+            (bench / "apps" / n).mkdir(parents=True)
+        (bench / "sites").mkdir()
+        (bench / "sites/apps.txt").write_text("\n".join(apps_txt) + "\n")
+        return bench
+
+    def test_reorders_to_apps_json_order(self):
+        bench = self.bench(["frappe", "app_a", "app_b"], ["frappe", "app_b", "app_a"])
+        with mock.patch.object(bench_apps, "BENCH", bench):
+            bench_apps.order_apps_txt(["frappe", "app_a", "app_b"])
+            bench_apps.assert_bench_apps(["frappe", "app_a", "app_b"])
+        self.assertEqual((bench / "sites/apps.txt").read_text(), "frappe\napp_a\napp_b\n")
+
+    def test_different_names_are_left_for_the_check(self):
+        bench = self.bench(["frappe", "app_a", "other"], ["frappe", "other", "app_a"])
+        with mock.patch.object(bench_apps, "BENCH", bench):
+            bench_apps.order_apps_txt(["frappe", "app_a", "app_b"])
+            self.assertEqual((bench / "sites/apps.txt").read_text(), "frappe\nother\napp_a\n")
+            self.assertBuildError(bench_apps.assert_bench_apps, ["frappe", "app_a", "app_b"], contains="expected")
+
+
 if __name__ == "__main__":
     unittest.main()

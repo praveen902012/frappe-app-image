@@ -591,6 +591,17 @@ def bench_frappe_version() -> str:
     return frappe_version_from_source((BENCH / "apps/frappe/frappe/__init__.py").read_text())
 
 
+def order_apps_txt(expected: list[str]) -> None:
+    """bench get-app rewrites sites/apps.txt from the directory listing, which has no fixed
+    order. Put it in apps.json order. Only the order changes: if the names differ, the file is
+    left alone and assert_bench_apps reports it."""
+    path = BENCH / "sites/apps.txt"
+    current = [l.strip() for l in path.read_text().splitlines() if l.strip()]
+    if current != expected and sorted(current) == sorted(expected):
+        log(f"sites/apps.txt: reordered {current} -> {expected} (apps.json order)")
+        path.write_text("\n".join(expected) + "\n")
+
+
 def assert_bench_apps(expected: list[str]) -> None:
     on_disk = sorted(p.name for p in (BENCH / "apps").iterdir() if p.is_dir())
     apps_txt = [l.strip() for l in (BENCH / "sites/apps.txt").read_text().splitlines() if l.strip()]
@@ -980,6 +991,7 @@ def cmd_custom() -> None:
         # After every app is installed: an app may import a module another app provides.
         check_imports(BENCH / "apps" / name, name, set(expected))
     shutil.rmtree(work, ignore_errors=True)
+    order_apps_txt(expected)
     if apps:
         record_resolution(apps)
         run(["bench", "build", "--apps", ",".join(expected[1:])], cwd=BENCH)
