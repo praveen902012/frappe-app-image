@@ -612,7 +612,7 @@ def bench_frappe_version() -> str:
 def assert_bench_apps(expected: list[str]) -> None:
     on_disk = sorted(p.name for p in (BENCH / "apps").iterdir() if p.is_dir())
     apps_txt = [l.strip() for l in (BENCH / "sites/apps.txt").read_text().splitlines() if l.strip()]
-    bad = (set(on_disk) | set(apps_txt)) & FORBIDDEN_APPS
+    bad = (set(on_disk) | set(apps_txt)) & forbidden_apps()
     if bad:
         raise BuildError(f"forbidden app(s) {sorted(bad)} ended up in apps/ or sites/apps.txt")
     if on_disk != sorted(expected):

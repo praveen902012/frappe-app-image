@@ -131,6 +131,28 @@ class InspectAppSwitchTest(t.TempDirCase):
             self.inspect(d)
 
 
+class BenchAppsSwitchTest(t.TempDirCase):
+    """The check on the finished bench (apps/ and sites/apps.txt) inside the image build."""
+
+    def bench(self, names):
+        bench = self.tmp / "bench"
+        for n in names:
+            (bench / "apps" / n).mkdir(parents=True)
+        (bench / "sites").mkdir()
+        (bench / "sites/apps.txt").write_text("\n".join(names) + "\n")
+        return mock.patch.object(bench_apps, "BENCH", bench)
+
+    def test_off_refuses_erpnext_in_the_bench(self):
+        with switch(None), self.bench(["frappe", "erpnext", "hrms"]):
+            self.assertBuildError(bench_apps.assert_bench_apps, ["frappe", "erpnext", "hrms"],
+                                  contains="forbidden app(s) ['erpnext']")
+
+    def test_on_accepts_erpnext_but_still_compares_with_apps_json(self):
+        with switch("1"), self.bench(["frappe", "erpnext", "hrms"]):
+            bench_apps.assert_bench_apps(["frappe", "erpnext", "hrms"])
+            self.assertBuildError(bench_apps.assert_bench_apps, ["frappe", "hrms"], contains="expected")
+
+
 class CommandLineSwitchTest(t.TempDirCase):
     """The real entry point, as scripts/build.sh and the workflow call it."""
 
