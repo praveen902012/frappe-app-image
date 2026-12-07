@@ -945,6 +945,29 @@ def cmd_os_build() -> None:
     with_snapshot(lambda: apt("install", "-y", "--no-install-recommends", *pkgs))
 
 
+# What nginx writes at start (its config from the template, its pid, logs and temp files).
+NGINX_PATHS = ("/etc/nginx/conf.d", "/etc/nginx/nginx.conf", "/etc/nginx/snippets", "/var/log/nginx",
+               "/var/lib/nginx", "/run/nginx.pid")
+RUN_UID = RUN_GID = 1000
+
+
+def own_nginx_paths(paths=NGINX_PATHS, chown=os.chown) -> None:
+    """The charts run every container as 1000:1000. Upstream's newer base images give these
+    paths to group 0 instead (for platforms that run with a random uid in group 0), so nginx
+    could not write its config. Give them to 1000:1000, as the older base images did."""
+    changed = 0
+    for top in paths:
+        top = Path(top)
+        if not top.exists() and not top.is_symlink():
+            continue
+        for p in (top, *(top.rglob("*") if top.is_dir() and not top.is_symlink() else ())):
+            st = p.lstat()
+            if (st.st_uid, st.st_gid) != (RUN_UID, RUN_GID):
+                chown(p, RUN_UID, RUN_GID, follow_symlinks=False)
+                changed += 1
+    log(f"nginx paths owned by {RUN_UID}:{RUN_GID} ({changed} changed)")
+
+
 def cmd_os_runtime() -> None:
     """Runtime stage, as root: Debian security updates and the custom apps' runtime Debian
     packages, from a dated snapshot; then remove installers the running image never uses
@@ -959,6 +982,7 @@ def cmd_os_runtime() -> None:
             apt("install", "-y", "--no-install-recommends", *pkgs)
 
     with_snapshot(work)
+    own_nginx_paths()
     import sysconfig
     site = Path(sysconfig.get_paths()["purelib"])
     gone = remove_paths([*pip_paths(site, Path("/usr/local/bin")), site / "uv",

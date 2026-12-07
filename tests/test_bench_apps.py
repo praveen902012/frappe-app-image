@@ -883,5 +883,29 @@ class DependencyClosureTest(TempDirCase):
         self.assertBuildError(bench_apps.dependency_closure, self.tmp / "node_modules", {"a"}, contains="not installed")
         self.assertBuildError(bench_apps.dependency_closure, self.tmp / "node_modules", {"zzz"}, contains="missing")
 
+
+class NginxPathsTest(TempDirCase):
+    def test_paths_not_owned_by_the_runtime_user_are_changed(self):
+        d = self.tmp / "conf.d"
+        d.mkdir()
+        (d / "a.conf").write_text("x")
+        (self.tmp / "nginx.pid").write_text("")
+        calls = []
+        with mock.patch.object(bench_apps, "RUN_UID", os.getuid() + 1), \
+                mock.patch.object(bench_apps, "RUN_GID", os.getgid()):
+            bench_apps.own_nginx_paths((str(d), str(self.tmp / "nginx.pid"), str(self.tmp / "missing")),
+                                       chown=lambda p, u, g, follow_symlinks: calls.append((Path(p).name, u, g)))
+        self.assertEqual(sorted(c[0] for c in calls), ["a.conf", "conf.d", "nginx.pid"])
+        self.assertTrue(all(c[1:] == (os.getuid() + 1, os.getgid()) for c in calls))
+
+    def test_paths_already_owned_are_left_alone(self):
+        d = self.tmp / "conf.d"
+        d.mkdir()
+        calls = []
+        with mock.patch.object(bench_apps, "RUN_UID", os.getuid()), \
+                mock.patch.object(bench_apps, "RUN_GID", d.stat().st_gid):
+            bench_apps.own_nginx_paths((str(d),), chown=lambda *a, **k: calls.append(a))
+        self.assertEqual(calls, [])
+
 if __name__ == "__main__":
     unittest.main()

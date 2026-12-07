@@ -112,6 +112,10 @@ res = subprocess.run(["node", "-e", code], cwd=frappe_dir, capture_output=True, 
 check(res.returncode == 0, f"socketio Node dependencies load ({len(bare)} packages)"
       + ("" if res.returncode == 0 else f": {res.stderr[-400:]}"))
 
+# --- nginx can start as this user (uid/gid 1000): it writes its config, pid, logs and temp files
+for path in ("/etc/nginx/conf.d", "/etc/nginx/nginx.conf", "/var/lib/nginx", "/var/log/nginx", "/run/nginx.pid"):
+    check(os.access(path, os.W_OK), f"{path} is writable by uid/gid 1000")
+
 # --- nothing that only belongs in the builder
 check(not list((BENCH / "apps").glob("*/.git")), "no .git directories in apps/")
 for tool in ("gcc", "cc", "make"):

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end install test, the same way the Helm chart runs the image:
 #   empty sites volume -> configure (chart's configure Job script) -> new site with every
-#   custom app (Frappe's installer, scripts/new_site.py) -> gunicorn + socketio -> /api/method/ping == pong.
+#   custom app (Frappe's installer, scripts/new_site.py) -> gunicorn + socketio + nginx -> /api/method/ping == pong.
 # Passwords travel only in environments (docker run -e NAME, value taken from this script's
 # environment), never on a command line: not in `docker run` argv, not in the container's argv.
 #
@@ -23,7 +23,7 @@ mkdir -p "$root/build"
 
 cleanup() {
   [[ "${KEEP:-0}" == 1 ]] && { echo "KEEP=1: leaving network $net, volume $vol and $run_id-* containers"; return; }
-  docker rm -f "$run_id-db" "$run_id-redis" "$run_id-web" "$run_id-socketio" >/dev/null 2>&1 || true
+  docker rm -f "$run_id-db" "$run_id-redis" "$run_id-web" "$run_id-socketio" "$run_id-nginx" >/dev/null 2>&1 || true
   docker volume rm "$vol" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
 }
@@ -101,4 +101,11 @@ io=$(probe 'http://socketio:9000/socket.io/?EIO=4&transport=polling') || {
   echo "the socketio container did not answer; its log:"; docker logs "$run_id-socketio" 2>&1 | tail -50; exit 1; }
 echo "socket.io: ${io:0:60}"
 [[ "$io" == 0\{* ]] || { docker logs "$run_id-socketio" | tail -50; exit 1; }
+# nginx in front, as the charts run it (uid/gid 1000): it writes its config at start.
+"${app[@]}" -d --name "$run_id-nginx" --network-alias nginx -e BACKEND=web:8000 -e SOCKETIO=socketio:9000 \
+  -e FRAPPE_SITE_NAME_HEADER="$SITE" "$ref" nginx-entrypoint.sh >/dev/null
+via=$(probe http://nginx:8080/api/method/ping) || {
+  echo "nginx did not answer; its log:"; docker logs "$run_id-nginx" 2>&1 | tail -50; exit 1; }
+echo "ping through nginx: $via"
+[[ "$via" == '{"message":"pong"}' ]] || { docker logs "$run_id-nginx" 2>&1 | tail -50; exit 1; }
 echo "PASS install test (${install_seconds}s for the new site)"
