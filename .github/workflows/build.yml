@@ -42,10 +42,10 @@ concurrency:
 env:
   BUILD_N: ${{ github.run_number }}
   IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
-  # The GitHub Actions cache holds ONLY the public Frappe core stages (scope frappe-core),
+  # The GitHub Actions cache holds ONLY the public Frappe core stages (scope frappe-core-<version>),
   # never the custom stage or the final image (they contain private app source, and pull
   # requests from forks can read caches of the default branch). See "Cache policy" below.
-  CORE_CACHE: type=gha,scope=frappe-core
+  # CORE_CACHE (type=gha,scope=frappe-core-<Frappe version>) is set by the Inputs step.
 
 jobs:
   build:
@@ -86,6 +86,10 @@ jobs:
           fi
           python3 image/bench_apps.py validate apps.json
           cat apps.json
+          # One cache scope per Frappe version, so builds of 15 and 16 do not evict each other.
+          major=$(python3 image/bench_apps.py build-args apps.json | sed -n 's/^FRAPPE_MAJOR=//p')
+          [[ "$major" =~ ^[0-9]{2}$ ]] || { echo "::error::cannot read the Frappe version from apps.json"; exit 1; }
+          echo "CORE_CACHE=type=gha,scope=frappe-core-$major" >> "$GITHUB_ENV"
 
       - name: Unit tests (image/bench_apps.py)
         run: python3 -m unittest discover -s tests -v

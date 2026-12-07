@@ -13,7 +13,8 @@
 #                  image against the tested one and only then creates the tag.
 #   COMPRESSION    layer compression for push/oci: zstd (default) or gzip
 #   GIT_TOKEN      token for private app repos (or GIT_TOKEN_FILE=path). Passed as a BuildKit secret.
-#   CACHE_FROM / CACHE_TO   e.g. type=gha,scope=frappe-core  /  type=gha,mode=max,scope=frappe-core
+#   CACHE_FROM / CACHE_TO   e.g. type=gha,scope=frappe-core-16  /  type=gha,mode=max,scope=frappe-core-16
+#                  (one scope per Frappe version, so the versions do not evict each other)
 #                  CACHE_TO with OUTPUT=load|push|oci and private apps would store their source in
 #                  the cache (mode=max keeps the custom stage); CI exports only OUTPUT=cache.
 #   SKIP_PRECHECK=1         skip the pre-build app check (it still runs inside the build)
@@ -94,6 +95,9 @@ docker buildx build \
   --platform linux/amd64 \
   --file Containerfile \
   "${target[@]}" \
+  --build-arg "BUILD_IMAGE=$BUILD_IMAGE" \
+  --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+  --build-arg "FRAPPE_DOCKER_COMMIT=$FRAPPE_DOCKER_COMMIT" \
   --build-arg "FRAPPE_URL=$FRAPPE_URL" \
   --build-arg "FRAPPE_BRANCH=$FRAPPE_BRANCH" \
   --build-arg "FRAPPE_COMMIT=$FRAPPE_COMMIT" \

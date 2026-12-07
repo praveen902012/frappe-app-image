@@ -94,11 +94,23 @@ for app in expected:
 check(not missing, "all /assets/*/node_modules/ references exist"
       + (f"; missing: {sorted(missing)[:10]} (add to FRAPPE_NODE_MODULES_KEEP)" if missing else ""))
 
-# --- socketio's Node dependencies resolve
-code = ("for (const m of ['socket.io','@redis/client','cookie']) require.resolve(m);"
+# --- socketio's Node dependencies load: every package its files require, with that package's
+# own dependencies (loading superagent loads qs, side-channel, ...). The server is not started.
+frappe_dir = BENCH / "apps/frappe"
+node_files = [frappe_dir / "socketio.js", frappe_dir / "node_utils.js",
+              *(p for p in (frappe_dir / "realtime").rglob("*.js") if "node_modules" not in p.parts)]
+bare = set()
+for f in node_files:
+    if f.is_file():
+        for m in re.finditer(r"""require\(\s*['"]([^'"./][^'"]*)['"]""", f.read_text()):
+            if not m.group(1).startswith("node:"):
+                bare.add(m.group(1))
+code = ("const b = new Set(require('module').builtinModules);"
+        f"for (const m of {json.dumps(sorted(bare | {'socket.io', '@redis/client'}))}) if (!b.has(m)) require(m);"
         "require('./node_utils'); console.log('ok')")
-res = subprocess.run(["node", "-e", code], cwd=BENCH / "apps/frappe", capture_output=True, text=True)
-check(res.returncode == 0, "socketio Node dependencies resolve" + ("" if res.returncode == 0 else f": {res.stderr[-300:]}"))
+res = subprocess.run(["node", "-e", code], cwd=frappe_dir, capture_output=True, text=True)
+check(res.returncode == 0, f"socketio Node dependencies load ({len(bare)} packages)"
+      + ("" if res.returncode == 0 else f": {res.stderr[-400:]}"))
 
 # --- nothing that only belongs in the builder
 check(not list((BENCH / "apps").glob("*/.git")), "no .git directories in apps/")

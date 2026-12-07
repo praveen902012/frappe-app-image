@@ -309,7 +309,7 @@ class BuildArgsTest(TempDirCase):
 
     def test_values_are_single_line(self):
         out = self.build_args([FRAPPE, app("acme_a"), app("acme_b", SHA_B)])
-        self.assertEqual(set(out), {"FRAPPE_URL", "FRAPPE_BRANCH", "FRAPPE_COMMIT", "CUSTOM_APPS",
+        self.assertEqual(set(out), {"FRAPPE_MAJOR", "BUILD_IMAGE", "BASE_IMAGE", "FRAPPE_DOCKER_COMMIT", "FRAPPE_URL", "FRAPPE_BRANCH", "FRAPPE_COMMIT", "CUSTOM_APPS",
                                     "APPS_LOCK", "APP_NAMES", "PIN7", "HAS_PRIVATE",
                                     "APT_PACKAGES", "APT_BUILD_PACKAGES"})
 
@@ -714,7 +714,10 @@ class ImportCheckTest(TempDirCase):
 
 
 class BuildArgsShellTest(TempDirCase):
-    GOOD = {"FRAPPE_URL": "https://github.com/frappe/frappe", "FRAPPE_BRANCH": "v16.35.0", "FRAPPE_COMMIT": SHA_F,
+    GOOD = {"FRAPPE_MAJOR": "16", "BUILD_IMAGE": bench_apps.BASES["16"]["build"],
+            "BASE_IMAGE": bench_apps.BASES["16"]["base"],
+            "FRAPPE_DOCKER_COMMIT": bench_apps.BASES["16"]["frappe_docker"],
+            "FRAPPE_URL": "https://github.com/frappe/frappe", "FRAPPE_BRANCH": "v16.35.0", "FRAPPE_COMMIT": SHA_F,
             "CUSTOM_APPS": '[{"a":"b c"}]', "APPS_LOCK": "[]", "APP_NAMES": "frappe x_app", "PIN7": "core",
             "HAS_PRIVATE": "0", "APT_PACKAGES": "libmagic1 poppler-utils", "APT_BUILD_PACKAGES": ""}
 
@@ -757,6 +760,9 @@ class BuildArgsShellTest(TempDirCase):
             "carriage return": self.lines({**self.GOOD, "APP_NAMES": "frappe\rx"}),
             "escape char": self.lines({**self.GOOD, "APP_NAMES": "frappe\x1b[2J"}),
             "bad commit": self.lines({**self.GOOD, "FRAPPE_COMMIT": "main"}),
+            "base image without a digest": self.lines({**self.GOOD, "BASE_IMAGE": "docker.io/frappe/base:v16.35.0"}),
+            "base image from elsewhere": self.lines({**self.GOOD, "BUILD_IMAGE": "docker.io/evil/build:v16.35.0@sha256:" + "0" * 64}),
+            "bad frappe_docker commit": self.lines({**self.GOOD, "FRAPPE_DOCKER_COMMIT": "main"}),
             "bad pin7": self.lines({**self.GOOD, "PIN7": "x;y"}),
             "bad has_private": self.lines({**self.GOOD, "HAS_PRIVATE": "yes"}),
             "bad branch": self.lines({**self.GOOD, "FRAPPE_BRANCH": "v1 x"}),
@@ -824,6 +830,58 @@ class OrderAppsTxtTest(TempDirCase):
             self.assertEqual((bench / "sites/apps.txt").read_text(), "frappe\nother\napp_a\n")
             self.assertBuildError(bench_apps.assert_bench_apps, ["frappe", "app_a", "app_b"], contains="expected")
 
+
+
+class FrappeVersions(LoadLockTest):
+    def test_supported_versions_and_their_base_images(self):
+        for branch, major in (("v16.35.0", "16"), ("version-16", "16"), ("v15.130.0", "15"), ("version-15", "15")):
+            with self.subTest(branch=branch):
+                self.assertEqual(bench_apps.frappe_major(branch), major)
+                frappe = {**FRAPPE, "branch": branch}
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    bench_apps.cmd_build_args(self.write([frappe, app("x_app")]))
+                args = dict(l.split("=", 1) for l in out.getvalue().splitlines())
+                self.assertEqual(args["FRAPPE_MAJOR"], major)
+                self.assertIn(f"/frappe/build:v{major}.", args["BUILD_IMAGE"])
+                self.assertIn(f"/frappe/base:v{major}.", args["BASE_IMAGE"])
+                self.assertRegex(args["BUILD_IMAGE"], r"@sha256:[0-9a-f]{64}$")
+                self.assertRegex(args["BASE_IMAGE"], r"@sha256:[0-9a-f]{64}$")
+                self.assertRegex(args["FRAPPE_DOCKER_COMMIT"], r"^[0-9a-f]{40}$")
+
+    def test_other_frappe_branches_are_refused(self):
+        for branch in ("develop", "main", "v14.99.0", "version-14", "v17.0.0", "v16.35", "v16.35.0-beta", "version-16-hotfix"):
+            with self.subTest(branch=branch):
+                self.assertIsNone(bench_apps.frappe_major(branch))
+                self.assertBuildError(bench_apps.load_lock, self.write([{**FRAPPE, "branch": branch}]),
+                                      contains="supported version")
+
+
+class DependencyClosureTest(TempDirCase):
+    def pkg(self, rel: str, **deps) -> None:
+        d = self.tmp / "node_modules" / rel
+        d.mkdir(parents=True)
+        (d / "package.json").write_text(json.dumps({"dependencies": deps}))
+
+    def test_a_nested_package_keeps_what_it_needs_from_the_top_level(self):
+        # superagent -> qs -> side-channel-map, whose nested get-intrinsic needs the top-level
+        # es-object-atoms (Frappe 15's realtime server).
+        self.pkg("superagent", qs="*")
+        self.pkg("qs", **{"side-channel-map": "*"})
+        self.pkg("side-channel-map", **{"get-intrinsic": "*"})
+        self.pkg("side-channel-map/node_modules/get-intrinsic", **{"es-object-atoms": "*", "@scope/x": "*"})
+        self.pkg("get-intrinsic")
+        self.pkg("es-object-atoms")
+        self.pkg("@scope/x", leaf="*")
+        self.pkg("leaf")
+        self.pkg("unused")
+        keep = bench_apps.dependency_closure(self.tmp / "node_modules", {"superagent"})
+        self.assertEqual(keep, {"superagent", "qs", "side-channel-map", "es-object-atoms", "@scope/x", "leaf"})
+
+    def test_a_missing_dependency_fails(self):
+        self.pkg("a", b="*")
+        self.assertBuildError(bench_apps.dependency_closure, self.tmp / "node_modules", {"a"}, contains="not installed")
+        self.assertBuildError(bench_apps.dependency_closure, self.tmp / "node_modules", {"zzz"}, contains="missing")
 
 if __name__ == "__main__":
     unittest.main()

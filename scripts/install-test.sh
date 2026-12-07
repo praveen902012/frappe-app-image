@@ -93,10 +93,12 @@ probe() {  # curl from inside the network, using the image's own curl
   docker run --rm --network "$net" --entrypoint curl "$ref" -fsS --retry 30 --retry-delay 2 \
     --retry-all-errors -H "Host: $SITE" "$@"
 }
-ping=$(probe http://web:8000/api/method/ping)
+ping=$(probe http://web:8000/api/method/ping) || {
+  echo "the web container did not answer; its log:"; docker logs "$run_id-web" 2>&1 | tail -50; exit 1; }
 echo "ping: $ping"
 [[ "$ping" == '{"message":"pong"}' ]] || { docker logs "$run_id-web" | tail -50; exit 1; }
-io=$(probe 'http://socketio:9000/socket.io/?EIO=4&transport=polling')
+io=$(probe 'http://socketio:9000/socket.io/?EIO=4&transport=polling') || {
+  echo "the socketio container did not answer; its log:"; docker logs "$run_id-socketio" 2>&1 | tail -50; exit 1; }
 echo "socket.io: ${io:0:60}"
 [[ "$io" == 0\{* ]] || { docker logs "$run_id-socketio" | tail -50; exit 1; }
 echo "PASS install test (${install_seconds}s for the new site)"
