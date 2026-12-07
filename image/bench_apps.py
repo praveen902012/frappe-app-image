@@ -57,6 +57,23 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)+(\.git)?$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 FRAPPE_URLS = {"https://github.com/frappe/frappe", "https://github.com/frappe/frappe.git"}
+# The official Frappe versions this engine builds, each on upstream's own images of that
+# version (frappe_docker), pinned by digest. "frappe_docker" is the commit the entrypoint
+# scripts are taken from. Bump a version's three values together.
+#   15: Python 3.11, Node 20    16: Python 3.14, Node 24
+BASES = {
+    "15": {
+        "build": "docker.io/frappe/build:v15.130.0@sha256:63bed232a22991265865756dadcd38357e32aaed0ac0de01fe70e0d9a910cf35",
+        "base": "docker.io/frappe/base:v15.130.0@sha256:76ead5f13d5e1d3b1e242d6423c74bb1b35d3e3acf0bad0002831d10ffbc6fad",
+        "frappe_docker": "d2593e8384f725f615e70d0ba236112512c181bb",
+    },
+    "16": {
+        "build": "docker.io/frappe/build:v16.35.0@sha256:1287daac854c11a0f422809e9d46f6e183609f98f6a80c81972a94b25c0c06ec",
+        "base": "docker.io/frappe/base:v16.35.0@sha256:e22739dbdcf1d2267711e369bc65cdd5f8ca15e4f474fe883cc9f1905cb4b023",
+        "frappe_docker": "51a27404fa88cfa7e1bd50403c3267961daf9aee",
+    },
+}
+FRAPPE_BRANCH_RE = re.compile(r"^(?:v(\d+)\.\d+\.\d+|version-(\d+))$")
 # Debian package names (policy: lowercase, digits, + - .; at least 2 chars). No versions,
 # no options: versions come from the dated snapshot (DEBIAN_SNAPSHOT).
 APT_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}$")
@@ -145,6 +162,19 @@ def frappe_version_from_source(text: str) -> str:
 # --------------------------------------------------------------------------- apps.json
 
 
+def frappe_major(branch: str) -> str | None:
+    """The supported Frappe version a frappe branch belongs to ("15", "16"), or None. Only
+    upstream's release tags (v15.130.0) and release branches (version-15) are built: the base
+    image has to match the framework."""
+    m = FRAPPE_BRANCH_RE.fullmatch(branch) if isinstance(branch, str) else None
+    major = (m.group(1) or m.group(2)) if m else None
+    return major if major in BASES else None
+
+
+def supported_frappe() -> str:
+    return " or ".join(f"v{m}.x.y / version-{m}" for m in sorted(BASES))
+
+
 def branch_ok(branch: str) -> bool:
     return bool(BRANCH_RE.fullmatch(branch)) and ".." not in branch and "//" not in branch \
         and not branch.startswith(("-", "/", ".")) and not branch.endswith(("/", ".", ".lock"))
@@ -218,6 +248,10 @@ def validate_apps(apps) -> list[dict]:
             errors.append("the first entry must be frappe")
         elif apps[0].get("url") not in FRAPPE_URLS:
             errors.append("apps.json[0]: the frappe url must be https://github.com/frappe/frappe(.git)")
+        elif isinstance(apps[0].get("branch"), str) and branch_ok(apps[0]["branch"]) \
+                and not frappe_major(apps[0]["branch"]):
+            errors.append("apps.json[0]: the frappe branch must be an official release tag or release "
+                          f"branch of a supported version: {supported_frappe()}")
     if errors:
         raise BuildError("invalid apps.json:\n  " + "\n  ".join(errors))
     return apps
@@ -241,7 +275,7 @@ def custom_pins_from_env() -> list[dict]:
         raise BuildError("CUSTOM_APPS must be a JSON list")
     if any(isinstance(a, dict) and a.get("name") == "frappe" for a in apps):
         raise BuildError("CUSTOM_APPS must not contain frappe")
-    frappe_stub = {"name": "frappe", "url": "https://github.com/frappe/frappe", "branch": "x", "commit": "0" * 40}
+    frappe_stub = {"name": "frappe", "url": "https://github.com/frappe/frappe", "branch": "version-16", "commit": "0" * 40}
     validate_apps([frappe_stub, *apps])
     return apps
 
@@ -1045,6 +1079,9 @@ def cmd_precheck(path: str) -> None:
         fetch_at_commit(frappe["url"], frappe["commit"], fdir)
         version = frappe_version_from_source((fdir / "frappe/__init__.py").read_text())
         log(f"frappe {version} at {frappe['commit'][:12]}")
+        if version.split(".")[0] != frappe_major(frappe["branch"]):
+            raise BuildError(f"the frappe commit is version {version}, not the version its branch names; "
+                             "the image would be built on the wrong base")
         known = {"frappe"}
         if len(apps) == 1:
             log("WARNING: no custom apps in apps.json; the image will contain Frappe only")
@@ -1064,7 +1101,10 @@ def cmd_build_args(path: str) -> None:
     lock = json.dumps(apps, separators=(",", ":"), sort_keys=True)
     pin7 = custom[0]["commit"][:7] if len(custom) == 1 else \
         ("core" if not custom else hashlib.sha256(lock.encode()).hexdigest()[:7])
+    major = frappe_major(frappe["branch"])
     out = {
+        "FRAPPE_MAJOR": major, "BUILD_IMAGE": BASES[major]["build"], "BASE_IMAGE": BASES[major]["base"],
+        "FRAPPE_DOCKER_COMMIT": BASES[major]["frappe_docker"],
         "FRAPPE_URL": frappe["url"], "FRAPPE_BRANCH": frappe["branch"], "FRAPPE_COMMIT": frappe["commit"],
         "CUSTOM_APPS": json.dumps(custom, separators=(",", ":"), sort_keys=True),
         "APPS_LOCK": lock,

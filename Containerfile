@@ -3,7 +3,9 @@
 # Frappe framework + custom apps, for the frappe/erpnext Helm chart.
 # Build with scripts/build.sh; it derives every build arg below from apps.json.
 #
-# Upstream pins (frappe_docker 51a27404, the commit that published the v16.35.0 images):
+# Upstream images (frappe_docker) of the Frappe version being built. scripts/build.sh passes
+# BUILD_IMAGE, BASE_IMAGE and FRAPPE_DOCKER_COMMIT for the version of the frappe entry in
+# apps.json; the table is BASES in image/bench_apps.py. The defaults here are version 16:
 #   frappe/build:v16.35.0  Python 3.14.7, Node 24.21.0, Debian 12, bench 5.31.0, build tools
 #   frappe/base:v16.35.0   same runtime without compilers; nginx, wkhtmltopdf, chromium, node
 ARG BUILD_IMAGE=docker.io/frappe/build:v16.35.0@sha256:1287daac854c11a0f422809e9d46f6e183609f98f6a80c81972a94b25c0c06ec
