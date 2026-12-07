@@ -50,7 +50,6 @@ BENCH = Path(os.environ.get("BENCH_PATH", "/home/frappe/frappe-bench"))
 DELTA = Path(os.environ.get("DELTA_PATH", "/home/frappe/delta"))
 # Custom app checkouts made by `fetch-custom` (the only step that sees the token) for `custom`.
 SRC = Path(os.environ.get("CUSTOM_SRC_PATH", "/home/frappe/custom-src"))
-FORBIDDEN_APPS = {"erpnext"}
 # Always used with fullmatch(): "$" alone would accept a trailing newline.
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -179,9 +178,6 @@ def validate_entry(app, where: str) -> list[str]:
                       "a leading '-', '/' or '.', or a trailing '/', '.' or '.lock'")
     if "private" in app and not isinstance(app["private"], bool):
         errors.append(f"{where}: private must be true or false")
-    repo = url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1].lower()
-    if name in FORBIDDEN_APPS or repo in FORBIDDEN_APPS:
-        errors.append(f"{where}: ERPNext is not allowed in this image")
     for key in APT_KEYS:
         if key not in app:
             continue
@@ -302,58 +298,58 @@ def python_requirements(app_dir: Path) -> tuple[list[str], dict]:
         f = app_dir / name
         if f.is_file():
             reqs += [l for l in f.read_text().splitlines() if l.strip() and not l.lstrip().startswith(("#", "-"))]
-    setup_py = app_dir / "setup.py"
-    if setup_py.is_file() and "erpnext" in setup_py.read_text().lower():
-        reqs.append("erpnext  # mentioned in setup.py")
     return reqs, frappe_deps
 
 
 def inspect_app(app_dir: Path, name: str, frappe_version: str, known: set[str]) -> None:
-    """Fail if the app needs ERPNext, an app we don't ship, or a different Frappe."""
+    """Fail if the app needs an app that is not listed before it in apps.json, or a different
+    Frappe. ERPNext is an app like any other: an app that requires it, depends on it or imports
+    it is fine when "erpnext" comes before it in apps.json."""
     problems: list[str] = []
     hooks = app_dir / name / "hooks.py"
     if not hooks.is_file():
         raise BuildError(f"{name}: {hooks.relative_to(app_dir)} not found (is 'name' the app's module name?)")
     required = required_apps_from_hooks(hooks.read_text(), f"{name}/hooks.py")
     for req in required:
-        if req in FORBIDDEN_APPS:
-            problems.append(f"hooks.py required_apps contains '{req}'")
-        elif req != "frappe" and req not in known:
+        if req not in ("frappe", name) and req not in known:
             problems.append(f"hooks.py requires app '{req}', which is not listed before it in apps.json")
 
     reqs, frappe_deps = python_requirements(app_dir)
-    for r in reqs:
-        if _req_name(r) in FORBIDDEN_APPS or "/erpnext" in r.lower():
-            problems.append(f"Python dependency on ERPNext: {r.strip()}")
     for dep_app, spec in frappe_deps.items():
-        if dep_app in FORBIDDEN_APPS:
-            problems.append(f"[tool.bench.frappe-dependencies] requires {dep_app} {spec}")
-        elif dep_app == "frappe":
+        if dep_app == "frappe":
             ok = spec_allows(spec, frappe_version)
             if ok is False:
                 problems.append(f"needs frappe {spec}, but the image pins frappe {frappe_version}")
             elif ok is None:
                 log(f"{name}: cannot evaluate frappe spec '{spec}' here (no 'packaging'); checked again in the build")
-        elif dep_app not in known:
-            problems.append(f"[tool.bench.frappe-dependencies] requires app '{dep_app}', not in apps.json")
+        elif dep_app != name and dep_app not in known:
+            problems.append(f"[tool.bench.frappe-dependencies] requires app '{dep_app}', "
+                            "which is not listed before it in apps.json")
 
-    importers = []
-    pat = re.compile(r"^\s*(from\s+erpnext[\s.]|import\s+erpnext\b)", re.M)
-    for py in (app_dir / name).rglob("*.py"):
-        try:
-            if pat.search(py.read_text(errors="ignore")):
-                importers.append(str(py.relative_to(app_dir)))
-        except OSError:
-            pass
-    if importers:
-        shown = ", ".join(importers[:5]) + (" ..." if len(importers) > 5 else "")
-        problems.append(f"Python code imports erpnext ({len(importers)} file(s): {shown})")
+    # ERPNext is not on PyPI under that name and is the app most often needed without being
+    # declared, so a dependency on it or an import of it is checked against apps.json as well.
+    if name != "erpnext" and "erpnext" not in known:
+        for r in reqs:
+            if _req_name(r) == "erpnext" or "/erpnext" in r.lower():
+                problems.append(f"Python dependency on ERPNext ({r.strip()}), but erpnext is not listed before it in apps.json")
+        importers = []
+        pat = re.compile(r"^\s*(from\s+erpnext[\s.]|import\s+erpnext\b)", re.M)
+        for py in (app_dir / name).rglob("*.py"):
+            try:
+                if pat.search(py.read_text(errors="ignore")):
+                    importers.append(str(py.relative_to(app_dir)))
+            except OSError:
+                pass
+        if importers:
+            shown = ", ".join(importers[:5]) + (" ..." if len(importers) > 5 else "")
+            problems.append(f"Python code imports erpnext ({len(importers)} file(s): {shown}), "
+                            "but erpnext is not listed before it in apps.json")
 
     if problems:
         raise BuildError(
-            f"custom app '{name}' cannot work in an image without ERPNext:\n  - "
+            f"custom app '{name}' cannot work in this image:\n  - "
             + "\n  - ".join(problems))
-    log(f"{name}: OK (required_apps={required or '[]'}, no ERPNext dependency)")
+    log(f"{name}: OK (required_apps={required or '[]'})")
 
 
 def spec_allows(spec: str, version: str):
@@ -591,12 +587,20 @@ def bench_frappe_version() -> str:
     return frappe_version_from_source((BENCH / "apps/frappe/frappe/__init__.py").read_text())
 
 
+def order_apps_txt(expected: list[str]) -> None:
+    """bench get-app rewrites sites/apps.txt from the directory listing, which has no fixed
+    order. Put it in apps.json order. Only the order changes: if the names differ, the file is
+    left alone and assert_bench_apps reports it."""
+    path = BENCH / "sites/apps.txt"
+    current = [l.strip() for l in path.read_text().splitlines() if l.strip()]
+    if current != expected and sorted(current) == sorted(expected):
+        log(f"sites/apps.txt: reordered {current} -> {expected} (apps.json order)")
+        path.write_text("\n".join(expected) + "\n")
+
+
 def assert_bench_apps(expected: list[str]) -> None:
     on_disk = sorted(p.name for p in (BENCH / "apps").iterdir() if p.is_dir())
     apps_txt = [l.strip() for l in (BENCH / "sites/apps.txt").read_text().splitlines() if l.strip()]
-    bad = (set(on_disk) | set(apps_txt)) & FORBIDDEN_APPS
-    if bad:
-        raise BuildError(f"forbidden app(s) {sorted(bad)} ended up in apps/ or sites/apps.txt")
     if on_disk != sorted(expected):
         raise BuildError(f"apps/ contains {on_disk}, expected {sorted(expected)}")
     if apps_txt != expected:
@@ -958,6 +962,10 @@ def cmd_custom() -> None:
     before = snapshot(tracked)
     work = Path(tempfile.mkdtemp(prefix="bench-apps-"))
     constraints = work / "frappe-constraints.txt"
+    # Frappe's resolved packages, frozen before the first app. bench get-app installs each app's
+    # pyproject dependencies with these versions held (uv reads UV_CONSTRAINT), so an app with a
+    # loose dependency cannot upgrade a package Frappe pins.
+    held = work / "frappe-held.txt"
     expected, known = ["frappe"], {"frappe"}
     for pin in apps:
         name, src = pin["name"], SRC / pin["name"]
@@ -966,7 +974,15 @@ def cmd_custom() -> None:
         verify_head(src, pin)
         # Inspect before any of the app's code (build backend, yarn scripts) runs.
         inspect_app(src, name, frappe_version, known)
-        run(["bench", "get-app", "--branch", pin["branch"], "--skip-assets", str(src)], cwd=BENCH)
+        if not held.is_file():
+            frozen_constraints(held)
+        try:
+            run(["bench", "get-app", "--branch", pin["branch"], "--skip-assets", str(src)], cwd=BENCH,
+                env={**tool_env(), "UV_CONSTRAINT": str(held)})
+        except BuildError as e:
+            raise BuildError(f"{e}\n{name}: its dependencies are installed with Frappe's package versions "
+                             "held; if the resolver output above reports a conflict, align the app's "
+                             "pins with frappe's") from None
         app_dir = BENCH / "apps" / name
         if not app_dir.is_dir():
             raise BuildError(f"bench get-app {src} did not create apps/{name}; fix 'name' in apps.json")
@@ -980,6 +996,7 @@ def cmd_custom() -> None:
         # After every app is installed: an app may import a module another app provides.
         check_imports(BENCH / "apps" / name, name, set(expected))
     shutil.rmtree(work, ignore_errors=True)
+    order_apps_txt(expected)
     if apps:
         record_resolution(apps)
         run(["bench", "build", "--apps", ",".join(expected[1:])], cwd=BENCH)

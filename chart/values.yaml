@@ -1,4 +1,4 @@
-# frappe-apps: Frappe framework + custom apps (no ERPNext), built by this repository's Containerfile.
+# frappe-apps: Frappe framework + custom apps, built by this repository's Containerfile.
 # Generic defaults. Copy values.16x.example.yaml (or write your own *.local.yaml, ignored by Git)
 # and set at least: site.name, erpnext.image.repository, erpnext.image.tag, the ingress host.
 #
@@ -9,7 +9,7 @@
 #
 # Guardrails (frappe-apps.guardrails in templates/_helpers.tpl, rendered with `fail`): the chart
 # refuses to render for namespace "erpnext", release "frappe", an image tag without @sha256 (unless
-# allowMutableTag), the frappe/erpnext image, erpnext in site.bootstrap.installApps, sidecars or
+# allowMutableTag), the upstream frappe/erpnext image, sidecars or
 # initContainers, any upstream job or bundled database/cache other than the pinned Valkey, and
 # Redis/database hosts outside the release namespace. See README.md.
 
@@ -23,7 +23,7 @@ site:
     # Rendered on demand only (helm template --show-only, see README); never by install/upgrade.
     enabled: false
     # Apps installed into the new site after frappe, in order (one --install-app=<app> argument each).
-    # Every entry must exist in the image's apps/ directory. "erpnext" is refused.
+    # Every entry must exist in the image's apps/ directory.
     installApps: []
     # Default: <fullname>-create-site
     jobName: ""

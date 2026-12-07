@@ -75,17 +75,12 @@ class LoadLockTest(TempDirCase):
     def test_frappe_only_is_valid(self):
         self.assertEqual(len(bench_apps.load_lock(self.write([FRAPPE]))), 1)
 
-    def test_erpnext_rejected_by_name(self):
-        bad = {**app("erpnext"), "url": "https://github.com/acme/something"}
-        self.assertBuildError(bench_apps.load_lock, self.write([FRAPPE, bad]), contains="ERPNext is not allowed")
-
-    def test_erpnext_rejected_by_url(self):
-        for url in ("https://github.com/frappe/erpnext", "https://github.com/frappe/erpnext.git",
-                    "https://github.com/acme/ERPNext/"):
+    def test_erpnext_is_an_app_like_any_other(self):
+        # By name, and from any repository (a fork, the upstream one).
+        for url in ("https://github.com/acme/erpnext", "https://github.com/frappe/erpnext.git"):
             with self.subTest(url=url):
-                bad = {**app("my_app"), "url": url}
-                self.assertBuildError(bench_apps.load_lock, self.write([FRAPPE, bad]),
-                                      contains="ERPNext is not allowed")
+                apps = [FRAPPE, {**app("erpnext"), "url": url}]
+                self.assertEqual(bench_apps.load_lock(self.write(apps)), apps)
 
     def test_bad_sha(self):
         for commit in ("abc1234", "A" * 40, "g" * 40, "a" * 41, "v1.0.0"):
@@ -197,7 +192,8 @@ class InspectAppTest(TempDirCase):
         for hooks in ('required_apps = ["erpnext"]\n', 'required_apps = ["frappe/erpnext"]\n'):
             with self.subTest(hooks=hooks):
                 d = self.make_app(name=f"a{abs(hash(hooks))}", hooks=hooks)
-                self.assertBuildError(self.inspect, d, contains="required_apps contains 'erpnext'")
+                self.assertBuildError(self.inspect, d, contains="requires app 'erpnext'")
+                self.inspect(d, known={"frappe", "erpnext"})
 
     def test_unknown_required_app(self):
         d = self.make_app(hooks='required_apps = ["hrms"]\n')
@@ -211,6 +207,7 @@ class InspectAppTest(TempDirCase):
             dependencies = ["ERPNext>=16"]
             """)
         self.assertBuildError(self.inspect, d, contains="Python dependency on ERPNext")
+        self.inspect(d, known={"frappe", "erpnext"})
 
     def test_erpnext_in_frappe_dependencies(self):
         d = self.make_app(pyproject="""
@@ -219,12 +216,14 @@ class InspectAppTest(TempDirCase):
             [tool.bench.frappe-dependencies]
             erpnext = ">=16.0.0"
             """)
-        self.assertBuildError(self.inspect, d, contains="frappe-dependencies] requires erpnext")
+        self.assertBuildError(self.inspect, d, contains="frappe-dependencies] requires app 'erpnext'")
+        self.inspect(d, known={"frappe", "erpnext"})
 
     def test_erpnext_in_requirements_txt(self):
         d = self.make_app()
         (d / "requirements.txt").write_text("# deps\nerpnext @ git+https://github.com/frappe/erpnext\n")
         self.assertBuildError(self.inspect, d, contains="Python dependency on ERPNext")
+        self.inspect(d, known={"frappe", "erpnext"})
 
     def test_import_erpnext_in_code(self):
         for code in ("import erpnext\n", "from erpnext.accounts import utils\n",
@@ -232,6 +231,13 @@ class InspectAppTest(TempDirCase):
             with self.subTest(code=code):
                 d = self.make_app(name=f"a{abs(hash(code))}", files={"overrides/x.py": code})
                 self.assertBuildError(self.inspect, d, contains="Python code imports erpnext")
+                self.inspect(d, known={"frappe", "erpnext"})
+
+    def test_erpnext_itself_passes(self):
+        # ERPNext imports itself and needs nothing but Frappe.
+        d = self.make_app(name="erpnext", hooks='required_apps = ["frappe/frappe"]\n',
+                          files={"accounts/x.py": "import erpnext\nfrom erpnext.accounts import utils\n"})
+        self.inspect(d)
 
     def test_erpnext_mentioned_but_not_imported(self):
         d = self.make_app(files={"x.py": 'NOTE = "works without erpnext"\nimport erpnext_helpers_x\n'})
@@ -308,7 +314,8 @@ class BuildArgsTest(TempDirCase):
                                     "APT_PACKAGES", "APT_BUILD_PACKAGES"})
 
     def test_invalid_apps_json_is_rejected(self):
-        self.assertBuildError(self.build_args, [FRAPPE, app("erpnext")], contains="ERPNext")
+        bad = {**app("acme_crm"), "url": "http://github.com/acme/acme_crm"}
+        self.assertBuildError(self.build_args, [FRAPPE, bad], contains="url must be https://")
 
 
 # --------------------------------------------------------------------------- url / branch validation
@@ -504,6 +511,14 @@ class TokenIsolationTest(TempDirCase):
         get_apps = [c for c, _ in fake.non_git() if c[:2] == ["bench", "get-app"]]
         self.assertEqual(get_apps, [["bench", "get-app", "--branch", "main", "--skip-assets", str(src / p["name"])]
                                     for p in pins])
+        # Frappe's packages are frozen once, before the first app, and held for every get-app.
+        freezes = [i for i, (c, _) in enumerate(fake.non_git()) if c[:3] == ["uv", "pip", "freeze"]]
+        first_get_app = [c for c, _ in fake.non_git()].index(get_apps[0])
+        self.assertEqual(len(freezes), 1)
+        self.assertLess(freezes[0], first_get_app)
+        held = {env.get("UV_CONSTRAINT") for c, env in fake.non_git() if c[:2] == ["bench", "get-app"]}
+        self.assertEqual(len(held), 1)
+        self.assertTrue(held.pop().endswith("frappe-held.txt"))
         self.assertTrue(fake.non_git())
         for cmd, env in fake.non_git():
             self.assertNoToken(env, " ".join(cmd[:2]))
@@ -782,6 +797,32 @@ class ReportPushedTest(unittest.TestCase):
         self.assertFalse(self.report.is_pushed(True, {"passed": False, "tagged": True}))
         self.assertFalse(self.report.is_pushed(True, {"passed": True}))
         self.assertFalse(self.report.is_pushed(True, None))
+
+
+class OrderAppsTxtTest(TempDirCase):
+    """bench writes sites/apps.txt in directory order; the engine restores apps.json order."""
+
+    def bench(self, on_disk, apps_txt):
+        bench = self.tmp / "bench"
+        for n in on_disk:
+            (bench / "apps" / n).mkdir(parents=True)
+        (bench / "sites").mkdir()
+        (bench / "sites/apps.txt").write_text("\n".join(apps_txt) + "\n")
+        return bench
+
+    def test_reorders_to_apps_json_order(self):
+        bench = self.bench(["frappe", "app_a", "app_b"], ["frappe", "app_b", "app_a"])
+        with mock.patch.object(bench_apps, "BENCH", bench):
+            bench_apps.order_apps_txt(["frappe", "app_a", "app_b"])
+            bench_apps.assert_bench_apps(["frappe", "app_a", "app_b"])
+        self.assertEqual((bench / "sites/apps.txt").read_text(), "frappe\napp_a\napp_b\n")
+
+    def test_different_names_are_left_for_the_check(self):
+        bench = self.bench(["frappe", "app_a", "other"], ["frappe", "other", "app_a"])
+        with mock.patch.object(bench_apps, "BENCH", bench):
+            bench_apps.order_apps_txt(["frappe", "app_a", "app_b"])
+            self.assertEqual((bench / "sites/apps.txt").read_text(), "frappe\nother\napp_a\n")
+            self.assertBuildError(bench_apps.assert_bench_apps, ["frappe", "app_a", "app_b"], contains="expected")
 
 
 if __name__ == "__main__":

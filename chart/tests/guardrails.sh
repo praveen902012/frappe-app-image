@@ -63,9 +63,11 @@ expect_fail() {
 echo "== guardrails (each must fail)"
 expect_fail "namespace erpnext" 'namespace "erpnext"' frappe-apps "$chart" -n erpnext "${example[@]}"
 expect_fail "release frappe" 'release name "frappe"' frappe "$chart" -n frappe-apps "${example[@]}"
-expect_fail "installApps erpnext" 'installApps contains erpnext' frappe-apps "$chart" -n frappe-apps "${example[@]}" \
-  --set 'site.bootstrap.installApps={my_app,erpnext}'
-expect_fail "installApps ERPNext (case)" 'installApps contains erpnext' frappe-apps "$chart" -n frappe-apps "${example[@]}" \
+# ERPNext is an app like any other: it may be in the install list (lowercase, as every app name).
+"$helm" template frappe-apps "$chart" -n frappe-apps "${example[@]}" --set site.bootstrap.enabled=true \
+  --set 'site.bootstrap.installApps={erpnext,my_app}' --show-only templates/site-bootstrap-job.yaml >"$out/erpnext.yaml" 2>"$out/erpnext.err" \
+  && grep -q -- '--install-app=erpnext' "$out/erpnext.yaml" && ok "installApps erpnext renders" || bad "installApps erpnext does not render: $(head -3 "$out/erpnext.err")"
+expect_fail "installApps ERPNext (not a valid app name)" 'not a valid Frappe app name' frappe-apps "$chart" -n frappe-apps "${example[@]}" \
   --set 'site.bootstrap.installApps={ERPNext}'
 expect_fail "installApps shell metacharacters" 'not a valid Frappe app name' frappe-apps "$chart" -n frappe-apps "${example[@]}" \
   --set 'site.bootstrap.installApps={a;rm}'

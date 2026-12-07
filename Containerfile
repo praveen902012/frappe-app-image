@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
-# Frappe framework + custom apps (no ERPNext), for the frappe/erpnext Helm chart.
+# Frappe framework + custom apps, for the frappe/erpnext Helm chart.
 # Build with scripts/build.sh; it derives every build arg below from apps.json.
 #
 # Upstream pins (frappe_docker 51a27404, the commit that published the v16.35.0 images):
@@ -74,7 +74,7 @@ ARG FRAPPE_COMMIT
 ARG APP_NAMES=""
 ARG IMAGE_SOURCE=""
 LABEL org.opencontainers.image.title="frappe-apps" \
-      org.opencontainers.image.description="Frappe framework with custom apps (no ERPNext)" \
+      org.opencontainers.image.description="Frappe framework with custom apps" \
       org.opencontainers.image.source="${IMAGE_SOURCE}" \
       io.frappe.apps="${APP_NAMES}" \
       io.frappe.frappe.commit="${FRAPPE_COMMIT}"

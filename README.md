@@ -1,7 +1,7 @@
 # frappe-app-image
 
 Build engine for a **linux/amd64 container image with the Frappe framework (v16.35.0) and
-our custom Frappe apps — and never ERPNext**. The image is a drop-in for the upstream
+our custom Frappe apps** (ERPNext, upstream or a fork, is one of them when listed). The image is a drop-in for the upstream
 `frappe/erpnext` image layout (same bench path, entrypoint and `start.sh`), so the same
 Helm chart patterns run it on the k3s cluster **16X**.
 
@@ -82,24 +82,26 @@ uv, and pip (pip also vendors an old setuptools that scanners flag). The bench C
 and setuptools stay. Every build with the same timestamp gets the same package versions; bump
 `DEBIAN_SNAPSHOT` (e.g. monthly) to take newer fixes. Only that layer is rebuilt.
 
-### ERPNext is kept out at three levels
+### Every app's needs are checked at three levels
 
-1. **Pre-check (before the build, on the runner)** — `bench_apps.py validate` rejects any
-   app named `erpnext` or whose URL ends in `/erpnext(.git)`. `bench_apps.py precheck`
-   then fetches every custom app at its pinned commit and fails if:
-   `hooks.py` `required_apps` contains `erpnext` (also `"frappe/erpnext"` style; a
-   non-literal `required_apps` is an error — check it by hand), an app requires an app that
-   is not listed before it, `pyproject.toml` / `requirements.txt` / `setup.py` depend on
-   ERPNext, `[tool.bench.frappe-dependencies]` requires `erpnext` or a Frappe range that
-   excludes the pinned Frappe, or any Python file does `import erpnext` / `from erpnext …`.
+ERPNext is an app like any other: list it in `apps.json` (the upstream repository or your own
+fork) and it is built and installed. An app that needs another app must come after it.
+
+1. **Pre-check (before the build, on the runner)** — `bench_apps.py precheck` fetches every
+   custom app at its pinned commit and fails if: `hooks.py` `required_apps` names an app that
+   is not listed before it (also `"frappe/erpnext"` style; a non-literal `required_apps` is an
+   error — check it by hand), `[tool.bench.frappe-dependencies]` requires an app that is not
+   listed before it or a Frappe range that excludes the pinned Frappe, or the app depends on
+   or imports `erpnext` while `erpnext` is not listed before it.
 2. **In the build** — the `custom` stage repeats the same inspection on the fetched checkout
    (before any of the app's code, e.g. its build backend, runs) and again on what
    `bench get-app` installed, verifies every app's HEAD against its pin, asserts that `apps/` and
-   `sites/apps.txt` contain exactly the expected apps (and never `erpnext`), and fails if a
-   custom app removed or replaced a Python package Frappe installed.
-3. **Final assertions on the image** — `scripts/smoke-test.sh` (`erpnext` not importable,
-   not in `apps/`, `apps.txt`, `apps.json`; `bench version` lists exactly our apps; Frappe
-   version matches) and `scripts/install-test.sh` (`bench --site … list-apps` has no ERPNext).
+   `sites/apps.txt` contain exactly the expected apps, and fails if a custom app removed or
+   replaced a Python package Frappe installed.
+3. **Final assertions on the image** — `scripts/smoke-test.sh` (`bench version` lists exactly
+   our apps; Frappe version matches; `erpnext` is importable only when it was asked for) and
+   `scripts/install-test.sh` (`bench --site … list-apps` lists ERPNext exactly when it was
+   one of the apps).
 
 ### Add or bump a custom app
 
@@ -209,7 +211,7 @@ full commit SHA.
 
 1. **Inputs** — validates `request_id`; decodes `apps_json_b64` (if given) over `apps.json`; validates `apps.json`.
 2. **Unit tests** (`tests/`).
-3. **Precheck** — the ERPNext / dependency / Frappe-range checks above, on every custom app.
+3. **Precheck** — the dependency / Frappe-range checks above, on every custom app.
 4. **Build + load** — `linux/amd64` with BuildKit pinned by digest
    (`moby/buildkit:v0.35.1@sha256:baf6138e…`, set via `setup-buildx-action` `driver-opts`),
    loaded into the runner's Docker. Cache policy (step "Cache policy"):
