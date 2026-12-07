@@ -1,6 +1,6 @@
 # frappe-app-image
 
-Build engine for a **linux/amd64 container image with the Frappe framework (v16.35.0) and
+Build engine for a **linux/amd64 container image with the official Frappe framework (version 16 or 15) and
 our custom Frappe apps** (ERPNext, upstream or a fork, is one of them when listed). The image is a drop-in for the upstream
 `frappe/erpnext` image layout (same bench path, entrypoint and `start.sh`), so the same
 Helm chart patterns run it on the k3s cluster **16X**.
@@ -121,13 +121,25 @@ Put the SHA in `apps.json`, then `python3 image/bench_apps.py validate apps.json
 `python3 image/bench_apps.py precheck apps.json` (needs `GIT_TOKEN`/`GIT_TOKEN_FILE` for
 private apps). Order matters: an app must come after the apps in its `required_apps`.
 
+### Frappe versions
+
+The engine builds **official Frappe version 15 and 16**. The `frappe` entry of `apps.json`
+picks the version by its `branch`: a release tag (`v16.35.0`, `v15.130.0`) or a release branch
+(`version-16`, `version-15`). Any other frappe branch is refused, because the base image has to
+match the framework. Each version builds on upstream's own `frappe/build` and `frappe/base`
+images of that version (15: Python 3.11, Node 20; 16: Python 3.14, Node 24), pinned by digest
+in `BASES` in `image/bench_apps.py`. Apps must be written for the version they are built with:
+ERPNext `v15.x` goes with Frappe 15, ERPNext `v16.x` with Frappe 16.
+
 ### Bump Frappe
 
 1. `git ls-remote https://github.com/frappe/frappe 'refs/tags/v16.X.Y' 'refs/tags/v16.X.Y^{}'`
-   → set `branch: v16.X.Y` and `commit` on the `frappe` entry.
-2. In `Containerfile`, update `BUILD_IMAGE` and `BASE_IMAGE` to `frappe/build:v16.X.Y` /
-   `frappe/base:v16.X.Y` **pinned by digest** (`docker buildx imagetools inspect …`), and
-   `FRAPPE_DOCKER_COMMIT` to the frappe_docker commit that published those images.
+   → set `branch: v16.X.Y` and `commit` on the `frappe` entry (the same for `v15.X.Y`).
+2. In `BASES` (`image/bench_apps.py`), update that version's `build` and `base` to
+   `frappe/build:vN.X.Y` / `frappe/base:vN.X.Y` **pinned by digest**
+   (`docker buildx imagetools inspect …`), and `frappe_docker` to the frappe_docker commit that
+   published those images. For version 16 also update the defaults in `Containerfile`.
+   Copy `image/bench_apps.py` to the deployer (`internal/precheck/bench_apps.py`).
 3. Update the comparison image if wanted (`REFERENCE` in `scripts/image-size.py`).
 4. Check custom apps' `[tool.bench.frappe-dependencies]` ranges (the precheck will tell you).
 
@@ -215,7 +227,7 @@ full commit SHA.
 4. **Build + load** — `linux/amd64` with BuildKit pinned by digest
    (`moby/buildkit:v0.35.1@sha256:baf6138e…`, set via `setup-buildx-action` `driver-opts`),
    loaded into the runner's Docker. Cache policy (step "Cache policy"):
-   - the GitHub Actions cache (scope `frappe-core`) only ever holds the **public Frappe core
+   - the GitHub Actions cache (scope `frappe-core-<Frappe version>`) only ever holds the **public Frappe core
      stages**: on pushes / dispatch a separate `OUTPUT=cache` build exports `core-runtime`
      (`mode=max`), and the app build only *reads* it. The custom stage and the final image
      contain private app source and are never exported (pull requests from forks can read the
