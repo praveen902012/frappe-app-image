@@ -2,7 +2,7 @@ apiVersion: v2
 name: frappe-apps
 description: Frappe framework with custom apps (no ERPNext) on k3s, wrapping the generic frappe/erpnext chart
 type: application
-version: 0.3.0
+version: 0.3.1
 appVersion: "16.35.0"
 dependencies:
   # The upstream "erpnext" chart is the generic Frappe chart (nginx, gunicorn, socketio, workers,
