@@ -26,15 +26,15 @@ def check(ok: bool, msg: str) -> None:
 os.chdir(BENCH)
 check(os.getuid() == 1000 and os.getgid() == 1000, f"runs as uid/gid 1000 (got {os.getuid()}/{os.getgid()})")
 
-# --- apps present, ERPNext absent
+# --- exactly the expected apps (ERPNext only when it was asked for)
 on_disk = sorted(p.name for p in (BENCH / "apps").iterdir() if p.is_dir())
 apps_txt = [l.strip() for l in (BENCH / "sites/apps.txt").read_text().splitlines() if l.strip()]
 apps_json = json.loads((BENCH / "sites/apps.json").read_text())
 check(on_disk == sorted(expected), f"apps/ = {on_disk}")
 check(apps_txt == expected, f"sites/apps.txt = {apps_txt}")
 check(sorted(apps_json) == sorted(expected), f"sites/apps.json lists {sorted(apps_json)}")
-check(importlib.util.find_spec("erpnext") is None, "erpnext is not importable")
-check("erpnext" not in on_disk + apps_txt + list(apps_json), "erpnext is not in apps/, apps.txt or apps.json")
+if "erpnext" not in expected:
+    check(importlib.util.find_spec("erpnext") is None, "erpnext is not importable (it was not asked for)")
 lock = json.loads((BENCH / "apps.lock.json").read_text()) if (BENCH / "apps.lock.json").exists() else []
 check([a["name"] for a in lock] == expected, "apps.lock.json matches the expected apps")
 

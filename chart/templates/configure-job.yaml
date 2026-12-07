@@ -36,10 +36,6 @@ spec:
           command: [bash, -ec]
           args:
             - |
-              if [ -e apps/erpnext ]; then
-                echo "GUARDRAIL: this image contains apps/erpnext; frappe-apps refuses ERPNext images" >&2
-                exit 1
-              fi
               ls -1 apps > sites/apps.txt
               test -f sites/common_site_config.json || echo '{}' > sites/common_site_config.json
               bench set-config -gp db_port "$DB_PORT"

@@ -78,7 +78,12 @@ install_seconds=$(( $(date +%s) - start ))
 echo "INSTALL_SECONDS=$install_seconds" > "$root/build/install-test.env"
 echo "new site took ${install_seconds}s"
 
-"${app[@]}" --rm "$ref" bash -ec "bench --site '$SITE' list-apps; ! bench --site '$SITE' list-apps | grep -qi erpnext"
+# ERPNext is on the site only when it was one of the apps to install.
+if [[ " ${custom[*]} " == *" erpnext "* ]]; then
+  "${app[@]}" --rm "$ref" bash -ec "bench --site '$SITE' list-apps; bench --site '$SITE' list-apps | grep -qi '^erpnext'"
+else
+  "${app[@]}" --rm "$ref" bash -ec "bench --site '$SITE' list-apps; ! bench --site '$SITE' list-apps | grep -qi erpnext"
+fi
 
 "${app[@]}" -d --name "$run_id-web" --network-alias web "$ref" >/dev/null
 "${app[@]}" -d --name "$run_id-socketio" --network-alias socketio -e FRAPPE_SOCKETIO_PORT=9000 \

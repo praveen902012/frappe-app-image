@@ -42,7 +42,8 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{/*
 Guardrails. Included by every template of this chart, so they also fire with --show-only.
 This chart must never render anything that could touch the existing ERPNext release
-(release "frappe" in namespace "erpnext") or install ERPNext.
+(release "frappe" in namespace "erpnext"), and never runs the upstream ERPNext image: ERPNext,
+like every app, comes only in an image built by this repository.
 */}}
 {{- define "frappe-apps.guardrails" -}}
 {{- if eq .Release.Namespace "erpnext" -}}
@@ -69,9 +70,6 @@ This chart must never render anything that could touch the existing ERPNext rele
 {{- fail (printf "GUARDRAIL: site.name %q is not a valid lowercase DNS name" $site) -}}
 {{- end -}}
 {{- range .Values.site.bootstrap.installApps -}}
-{{- if eq (lower (toString .)) "erpnext" -}}
-{{- fail "GUARDRAIL: site.bootstrap.installApps contains erpnext; this chart never installs ERPNext" -}}
-{{- end -}}
 {{- if not (regexMatch "^[a-z][a-z0-9_]*$" (toString .)) -}}
 {{- fail (printf "GUARDRAIL: site.bootstrap.installApps entry %q is not a valid Frappe app name" (toString .)) -}}
 {{- end -}}

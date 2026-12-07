@@ -22,8 +22,6 @@ def main(argv):
 		if not arg.startswith(PREFIX):
 			sys.exit(f"unexpected argument {arg!r}")
 		apps.append(arg[len(PREFIX):])
-	if any(app.strip().lower() == "erpnext" for app in apps):
-		sys.exit("GUARDRAIL: refusing to install erpnext")
 	# pop: the passwords leave this process's environment (and every child's) right away.
 	root_password = os.environ.pop("DB_ROOT_PASSWORD", "")
 	admin_password = os.environ.pop("ADMIN_PASSWORD", "")
