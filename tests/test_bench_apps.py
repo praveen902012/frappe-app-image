@@ -856,5 +856,32 @@ class FrappeVersions(LoadLockTest):
                 self.assertBuildError(bench_apps.load_lock, self.write([{**FRAPPE, "branch": branch}]),
                                       contains="supported version")
 
+
+class DependencyClosureTest(TempDirCase):
+    def pkg(self, rel: str, **deps) -> None:
+        d = self.tmp / "node_modules" / rel
+        d.mkdir(parents=True)
+        (d / "package.json").write_text(json.dumps({"dependencies": deps}))
+
+    def test_a_nested_package_keeps_what_it_needs_from_the_top_level(self):
+        # superagent -> qs -> side-channel-map, whose nested get-intrinsic needs the top-level
+        # es-object-atoms (Frappe 15's realtime server).
+        self.pkg("superagent", qs="*")
+        self.pkg("qs", **{"side-channel-map": "*"})
+        self.pkg("side-channel-map", **{"get-intrinsic": "*"})
+        self.pkg("side-channel-map/node_modules/get-intrinsic", **{"es-object-atoms": "*", "@scope/x": "*"})
+        self.pkg("get-intrinsic")
+        self.pkg("es-object-atoms")
+        self.pkg("@scope/x", leaf="*")
+        self.pkg("leaf")
+        self.pkg("unused")
+        keep = bench_apps.dependency_closure(self.tmp / "node_modules", {"superagent"})
+        self.assertEqual(keep, {"superagent", "qs", "side-channel-map", "es-object-atoms", "@scope/x", "leaf"})
+
+    def test_a_missing_dependency_fails(self):
+        self.pkg("a", b="*")
+        self.assertBuildError(bench_apps.dependency_closure, self.tmp / "node_modules", {"a"}, contains="not installed")
+        self.assertBuildError(bench_apps.dependency_closure, self.tmp / "node_modules", {"zzz"}, contains="missing")
+
 if __name__ == "__main__":
     unittest.main()

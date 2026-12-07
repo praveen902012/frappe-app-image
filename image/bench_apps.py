@@ -696,15 +696,25 @@ def runtime_requires(app_dir: Path, builtins: set[str]) -> set[str]:
 
 
 def dependency_closure(nm: Path, roots: set[str]) -> set[str]:
-    keep, todo = set(), list(roots)
-    while todo:
-        name = todo.pop()
-        if name in keep:
-            continue
-        pdir = nm / name
-        if not pdir.is_dir():
+    """Top-level packages of `nm` that `roots` need at runtime. Dependencies are resolved the
+    way Node does: from the package's own node_modules upwards. A package nested under a kept
+    package stays with it, and its own dependencies are followed too (they often resolve to
+    the top level)."""
+    keep: set[str] = set()
+    seen: set[Path] = set()
+    todo: list[Path] = []
+    for name in roots:
+        if not (nm / name).is_dir():
             raise BuildError(f"node package '{name}' is needed at runtime but missing from {nm}")
-        keep.add(name)
+        todo.append(nm / name)
+    while todo:
+        pdir = todo.pop()
+        if pdir in seen:
+            continue
+        seen.add(pdir)
+        rel = pdir.relative_to(nm).parts
+        top = "/".join(rel[:2]) if rel[0].startswith("@") else rel[0]
+        keep.add(top)
         try:
             meta = json.loads((pdir / "package.json").read_text())
         except (OSError, json.JSONDecodeError):
@@ -712,12 +722,18 @@ def dependency_closure(nm: Path, roots: set[str]) -> set[str]:
         deps = {**meta.get("dependencies", {}), **meta.get("optionalDependencies", {}),
                 **meta.get("peerDependencies", {})}
         for dep in deps:
-            # A dependency nested under the package itself is kept with it.
-            if (pdir / "node_modules" / dep).is_dir():
-                continue
-            if (nm / dep).is_dir():
-                todo.append(dep)
+            found = None
+            for base in (pdir, *pdir.parents):
+                if base == nm:
+                    found = nm / dep if (nm / dep).is_dir() else None
+                    break
+                if (base / "node_modules" / dep).is_dir():
+                    found = base / "node_modules" / dep
+                    break
+            if found is not None:
+                todo.append(found)
             elif dep in meta.get("dependencies", {}):
+                name = "/".join(pdir.relative_to(nm).parts)
                 raise BuildError(f"'{name}' needs '{dep}', which is not installed")
     return keep
 
