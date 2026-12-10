@@ -1,0 +1,158 @@
+name: Build app image
+# An image built from a Dockerfile in someone's repository, for a custom app of the deployer.
+# The deployer dispatches this workflow and finds its run by this name: "build req-<request_id>".
+run-name: ${{ format('build req-{0}', inputs.request_id) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      spec_b64:
+        description: base64 of {"name","url","commit","context","dockerfile","private"} (see scripts/app_build.py)
+        type: string
+        required: true
+      request_id:
+        description: Request id (letters, digits, . _ -; max 64). Run name becomes "build req-<id>"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-app-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Native amd64: no QEMU.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Inputs (what to build)
+        id: inputs
+        env:
+          # Passed through env, never interpolated into a script.
+          SPEC_B64: ${{ inputs.spec_b64 }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: python3 scripts/app_build.py inputs
+
+      - name: Image name
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          echo "IMAGE=ghcr.io/$owner/app-builds" >> "$GITHUB_ENV"
+
+      # A private repository is read with a token of the GitHub App's installation on the
+      # repository's owner: short-lived, this one repository only, contents:read only. The
+      # owner has to have installed the App and granted it the repository. Without the App
+      # variable, the APPS_GIT_TOKEN secret is used instead. A public repository needs neither.
+      - name: GitHub App token for the repository
+        id: app-token
+        if: steps.inputs.outputs.app_private == 'true' && vars.APPS_GITHUB_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.APPS_GITHUB_APP_ID }}
+          private-key: ${{ secrets.APPS_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ steps.inputs.outputs.app_owner }}
+          repositories: ${{ steps.inputs.outputs.app_repo }}
+          permission-contents: read
+
+      # Exactly one commit, no history. The token is given to this one git command and is
+      # stored nowhere; the clone's .git is removed before anything of the repository runs.
+      - name: Fetch the source at the commit
+        env:
+          GIT_TOKEN: ${{ steps.inputs.outputs.app_private == 'true' && (steps.app-token.outputs.token || secrets.APPS_GIT_TOKEN) || '' }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          src="$RUNNER_TEMP/src"
+          rm -rf "$src"; mkdir -p "$src"
+          git -C "$src" init -q
+          auth=()
+          if [[ -n "$GIT_TOKEN" ]]; then
+            basic=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w0)
+            echo "::add-mask::$basic"
+            auth=(-c "http.extraheader=AUTHORIZATION: basic $basic")
+          fi
+          git -C "$src" "${auth[@]}" fetch -q --depth 1 "$APP_URL" "$APP_COMMIT"
+          git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          [[ "$(git -C "$src" rev-parse HEAD)" == "$APP_COMMIT" ]] || { echo "::error::fetched another commit"; exit 1; }
+          rm -rf "$src/.git"
+          python3 scripts/app_build.py paths "$src" | tee build/paths.env
+          cat build/paths.env >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # BuildKit pinned by digest (multi-arch index of moby/buildkit:v0.35.1).
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+      # The Dockerfile is someone else's code. It is built before the registry login, with no
+      # secret, no cache import and no access to this repository; nothing is exported to the
+      # Actions cache, because the layers hold private source.
+      - name: Build (no registry credentials yet)
+        id: build
+        run: |
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$APP_COMMIT" \
+            --file "$DOCKERFILE" --output type=cacheonly "$CONTEXT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same build again, from the builder's cache, pushed by digest; the tag is created
+      # only after the digest is known.
+      - name: Push by digest, then tag
+        id: push
+        run: |
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$APP_COMMIT" \
+            --file "$DOCKERFILE" --metadata-file build/metadata.json \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true" "$CONTEXT"
+          digest=$(python3 -c "import json;print(json.load(open('build/metadata.json')).get('containerimage.digest',''))")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the push returned no digest"; exit 1; }
+          printf 'IMAGE=%s\nDIGEST=%s\n' "$IMAGE" "$digest" > build/pushed.env
+          docker buildx imagetools inspect --format '{{json .Image}}' "$IMAGE@$digest" > build/image-config.json || true
+          docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE@$digest"
+          echo "TAGGED=1" >> build/pushed.env
+          echo "$IMAGE:$TAG@$digest"
+
+      - name: Report (build/report.json)
+        if: always()
+        env:
+          PUSHED: ${{ steps.push.outcome == 'success' }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 scripts/app_build.py report
+          {
+            echo "## App image"
+            python3 - <<'PY'
+          import json
+          r = json.load(open("build/report.json"))
+          print(f"- request: `{r['request_id']}`")
+          print(f"- image: `{r['ref']}`" if r["pushed"] else "- image: not pushed")
+          for a in r["apps"]:
+              print(f"- source: `{a['name']}` at `{a['commit']}`")
+          c = r["image_config"]
+          print(f"- the image runs as user `{c['user'] or 'root (none set)'}` and exposes `{', '.join(c['exposed_ports']) or 'no port'}`")
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The deployer downloads the artifact named exactly "build-report-<run_number>";
+      # report.json is at the root of the archive.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: build-report-${{ github.run_number }}
+          path: |
+            build/report.json
+          if-no-files-found: warn
+          retention-days: 30
